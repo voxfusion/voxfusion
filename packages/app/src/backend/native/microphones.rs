@@ -101,6 +101,23 @@ pub fn replacement(host: &cpal::Host) -> Option<(cpal::Device, InputKind)> {
     Some((devices.swap_remove(index), kinds[index]))
 }
 
+/// When the system default input is a Bluetooth headset and the user did not
+/// explicitly pick it, prefer a wired or built-in microphone (while the lid is
+/// open). Opening a Bluetooth headset's microphone switches it to its call
+/// profile, which stalls start by 200–1,000 ms and drops audio to muffled
+/// low-bandwidth voice quality.
+pub fn non_bluetooth_default(host: &cpal::Host) -> Option<(cpal::Device, InputKind)> {
+    let mut devices: Vec<cpal::Device> = host.input_devices().ok()?.collect();
+    let kinds: Vec<InputKind> = devices.iter().map(kind).collect();
+    let index = non_bluetooth_index(&kinds, lid_closed())?;
+    Some((devices.swap_remove(index), kinds[index]))
+}
+
+fn non_bluetooth_index(kinds: &[InputKind], lid_is_closed: bool) -> Option<usize> {
+    let first = |wanted: InputKind| kinds.iter().position(|kind| *kind == wanted);
+    first(InputKind::Wired).or_else(|| (!lid_is_closed).then(|| first(InputKind::BuiltIn)).flatten())
+}
+
 /// What [`report`] tells about the microphones.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -14,9 +14,13 @@ use crate::{
 };
 
 pub fn run() {
-    // Asking for System Audio Recording relaunches this executable with an
-    // argument (see `backend::native::media`); that copy does only that.
-    if native::run_permission_request_if_asked() || diagnostics::run_if_asked() {
+    // Subprocess modes relaunch this executable with an argument so they
+    // inherit the bundle's code signature without starting GPUI or locking the
+    // single-instance socket.
+    if native::run_engine_worker_if_asked()
+        || native::run_permission_request_if_asked()
+        || diagnostics::run_if_asked()
+    {
         return;
     }
 
@@ -93,6 +97,7 @@ pub fn run() {
 
         cx.on_app_quit(|_| async {
             log::warn!(target: "runtime", "exit");
+            native::evict_engine_worker("app_quit");
             native::restore_media_on_exit();
             single_instance::release();
         })

@@ -55,8 +55,8 @@ core-foundation-sys = "0.8"
 objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSEnumerator", "NSGeometry"] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSWorkspace", "NSResponder", "NSRunningApplication", "NSEvent", "NSWindow", "NSPanel", "NSView", "NSScreen", "objc2-core-foundation", "block2"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSEnumerator", "NSGeometry", "NSData", "NSNotification", "NSOperation"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSWorkspace", "NSResponder", "NSRunningApplication", "NSEvent", "NSWindow", "NSPanel", "NSView", "NSScreen", "NSPasteboard", "NSPasteboardItem", "objc2-core-foundation", "block2"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 objc2-core-graphics = { version = "0.3", features = ["CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
 

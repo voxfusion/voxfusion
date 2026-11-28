@@ -151,14 +151,32 @@ pub fn list_audio_devices() -> Result<Vec<AudioDevice>, String> {
 }
 
 /// The microphone a recording uses: the one chosen in the settings, or the
-/// system default, unless that is the built-in microphone and the lid is
-/// closed.
+/// system default — avoiding a closed laptop's built-in microphone, and
+/// avoiding switching a Bluetooth headset into its slow, low-bandwidth call
+/// profile when using the system default and a wired or built-in mic is ready.
 pub(super) fn input_device(
     host: &cpal::Host,
     device_name: Option<&str>,
 ) -> Result<(cpal::Device, InputKind), String> {
+    let explicit = device_name
+        .filter(|name| *name != "default" && !name.is_empty())
+        .is_some();
     let device = chosen_input_device(host, device_name)?;
     let kind = microphones::kind(&device);
+
+    if !explicit
+        && kind == InputKind::Bluetooth
+        && let Some((preferred, preferred_kind)) = microphones::non_bluetooth_default(host)
+    {
+        log::info!(
+            target: "audio",
+            "bluetooth_default_microphone_skipped device={:?} replacement={:?} kind={preferred_kind:?}",
+            read_device_name(&device).unwrap_or_default(),
+            read_device_name(&preferred).unwrap_or_default()
+        );
+        return Ok((preferred, preferred_kind));
+    }
+
     if kind != InputKind::BuiltIn || !microphones::lid_closed() {
         return Ok((device, kind));
     }

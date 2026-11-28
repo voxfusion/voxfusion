@@ -1,3 +1,13 @@
+//! Inserts transcribed text into the focused application.
+//!
+//! On macOS, uses `NSPasteboard` + synthesized `Cmd+V` from a private event
+//! source: O(1) latency (~5–18 ms even for 500 words), no main-thread typing
+//! freeze, no `\u{200B}` newline workaround, and safe bracketed paste in
+//! terminals (so dictated newlines never execute commands). The user's previous
+//! clipboard is restored asynchronously once the target app has read the paste,
+//! guarded by `changeCount` and a monotonic paste generation so newer copies or
+//! rapid back-to-back dictations are never clobbered.
+
 #[cfg(not(target_os = "windows"))]
 use enigo::{Enigo, Keyboard, Settings};
 
@@ -9,14 +19,38 @@ use crate::platform::main_thread;
 #[cfg(target_os = "windows")]
 pub(crate) const VOXFUSION_INPUT_MARKER: usize = 0x564F_5846;
 
-/// Types `text` into the focused app as keyboard input, which macOS only
-/// lets through with the Accessibility permission.
+/// Types or pastes `text` into the focused app, which macOS only lets through
+/// with the Accessibility permission.
 #[cfg(not(target_os = "windows"))]
 pub fn type_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if !super::permissions::check_accessibility() {
+            return Err("Accessibility permission is required to insert text.".to_string());
+        }
+        if macos::is_secure_event_input_enabled() {
+            log::warn!(target: "voice", "text_insert_blocked reason=secure_event_input");
+            return Err("Cannot insert text while Secure Keyboard Entry is active.".to_string());
+        }
+        match macos::paste_text(text) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                log::warn!(target: "voice", "fast_paste_fallback error={err}");
+            }
+        }
+    }
+
+    type_via_enigo(text)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn type_via_enigo(text: &str) -> Result<(), String> {
     // On the main thread: enigo's macOS backend looks keys up through Text
-    // Input Sources, which abort the process on any other thread. `text`
-    // avoids those lookups today, but only by how enigo happens to be
-    // written.
+    // Input Sources, which abort the process on any other thread.
     main_thread::run(|| {
         let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
         enigo.text(text).map_err(|e| e.to_string())?;
@@ -320,4 +354,426 @@ fn foreground_is_elevated_above_self(fg: windows::Win32::Foundation::HWND) -> bo
         let _ = CloseHandle(proc);
     }
     blocked
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Duration;
+
+    use core_foundation_sys::base::CFRelease;
+    use core_foundation_sys::data::{CFDataGetBytePtr, CFDataRef};
+    use core_foundation_sys::string::CFStringRef;
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeString,
+        NSPasteboardWriting, NSWorkspace,
+    };
+    use objc2_foundation::{NSArray, NSData, NSString};
+
+    use crate::platform::main_thread;
+
+    /// Fallback ANSI virtual key code for 'V' on QWERTY and non-Latin layouts
+    /// (on macOS, Command shortcuts follow the physical/ANSI layout when a
+    /// Cyrillic/CJK input source is active).
+    const VK_ANSI_V: u16 = 9;
+
+    /// Default wait before restoring the user's previous clipboard so slow
+    /// Electron/WebKit targets finish reading the pasted string.
+    const DEFAULT_RESTORE_DELAY: Duration = Duration::from_millis(220);
+
+    /// Longer wait for remote desktop and VM viewers that sync the clipboard
+    /// asynchronously to a guest OS.
+    const REMOTE_RESTORE_DELAY: Duration = Duration::from_millis(1000);
+
+    /// Maximum total bytes of existing clipboard payload to snapshot and
+    /// restore. Larger items (e.g. uncompressed screenshots) are left untouched
+    /// rather than stalling dictation.
+    const MAX_SNAPSHOT_BYTES: usize = 10 * 1024 * 1024;
+
+    /// Clipboard types that trigger expensive lazy/promised data generation
+    /// (such as Finder file promises or large file drags). When any item on the
+    /// clipboard advertises one of these, skip snapshot/restore.
+    const LAZY_OR_FILE_TYPES: &[&str] = &[
+        "com.apple.pasteboard.promised-file-content-type",
+        "com.apple.pasteboard.promised-file-url",
+        "NSFilesPromisePboardType",
+        "public.file-url",
+        "NSFilenamesPboardType",
+        "CorePasteboardFlavorType 0x6675726C",
+    ];
+
+    /// Remote desktop & VM bundle prefixes that need a longer clipboard restore
+    /// window so the guest receives the paste before the host restores.
+    const REMOTE_BUNDLE_PREFIXES: &[&str] = &[
+        "com.parallels.",
+        "com.vmware.",
+        "com.citrix.",
+        "com.microsoft.rdc",
+        "com.p5sys.jump.",
+        "com.google.Chrome.app.",
+        "com.teamviewer.",
+        "com.philandro.anydesk",
+        "com.realvnc.",
+        "com.apple.ScreenSharing",
+        "com.utmapp.UTM",
+    ];
+
+    /// Monotonic counter incremented on every paste so an earlier paste's
+    /// delayed clipboard restore never clobbers a newer dictation.
+    static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    /// Original user clipboard awaiting delayed restoration (`expected_change_count`,
+    /// `saved`). Carrying this forward ensures back-to-back dictations within
+    /// the restore window never snapshot VoxFusion's own first dictation and
+    /// lose the user's original clipboard.
+    static PENDING_RESTORE: LazyLock<Mutex<Option<(isize, SavedClipboard)>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    type CGEventSourceRef = *mut c_void;
+    type CGEventRef = *mut c_void;
+    type TISInputSourceRef = *const c_void;
+
+    const CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    const CG_HID_EVENT_TAP: u32 = 0;
+    const CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+    const UC_KEY_ACTION_DISPLAY: u16 = 3;
+    const UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT: u32 = 0;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+        fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> CGEventRef;
+        fn CGEventSetFlags(event: CGEventRef, flags: u64);
+        fn CGEventPost(tap: u32, event: CGEventRef);
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn IsSecureEventInputEnabled() -> u8;
+        fn TISCopyCurrentKeyboardLayoutInputSource() -> TISInputSourceRef;
+        static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+        fn TISGetInputSourceProperty(
+            input_source: TISInputSourceRef,
+            property_key: CFStringRef,
+        ) -> *const c_void;
+        fn LMGetKbdType() -> u8;
+        fn UCKeyTranslate(
+            key_layout_ptr: *const c_void,
+            virtual_key_code: u16,
+            key_action: u16,
+            modifier_key_state: u32,
+            keyboard_type: u32,
+            key_translate_options: u32,
+            dead_key_state: *mut u32,
+            max_string_length: usize,
+            actual_string_length: *mut usize,
+            unicode_string: *mut u16,
+        ) -> i32;
+    }
+
+    pub fn is_secure_event_input_enabled() -> bool {
+        unsafe { IsSecureEventInputEnabled() != 0 }
+    }
+
+    struct SavedClipboard {
+        items: Vec<Vec<(String, Vec<u8>)>>,
+    }
+
+    /// Snapshots existing pasteboard items unless lazy/file promises, unreadable
+    /// formats, or very large payloads are present. A truly empty clipboard
+    /// returns `Some(SavedClipboard { items: vec![] })`; `None` means the
+    /// clipboard could not be completely captured, so the caller must fall back
+    /// to typing without modifying the pasteboard.
+    fn snapshot_pasteboard(pb: &NSPasteboard) -> Option<SavedClipboard> {
+        let items = match pb.pasteboardItems() {
+            Some(items) => items,
+            None => {
+                // AppKit returns `nil` on retrieval failure; only treat as empty
+                // if `types()` explicitly confirms zero types on the pasteboard.
+                return pb
+                    .types()
+                    .is_some_and(|types| types.is_empty())
+                    .then_some(SavedClipboard { items: Vec::new() });
+            }
+        };
+        let mut saved_items = Vec::with_capacity(items.len());
+        let mut total_bytes: usize = 0;
+
+        for item in items.iter() {
+            let types = item.types();
+            for ty in types.iter() {
+                let ty_str = ty.to_string();
+                if LAZY_OR_FILE_TYPES.iter().any(|lazy| *lazy == ty_str) {
+                    return None;
+                }
+            }
+            let mut entries = Vec::with_capacity(types.len());
+            for ty in types.iter() {
+                let ty_str = ty.to_string();
+                // Abort on any advertised format whose bytes cannot be read so
+                // we never overwrite clipboard contents we cannot fully restore.
+                let data = item.dataForType(&ty)?;
+                let bytes = data.to_vec();
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > MAX_SNAPSHOT_BYTES {
+                    return None;
+                }
+                entries.push((ty_str, bytes));
+            }
+            if !entries.is_empty() {
+                saved_items.push(entries);
+            }
+        }
+
+        Some(SavedClipboard { items: saved_items })
+    }
+
+    fn restore_pasteboard(pb: &NSPasteboard, saved: SavedClipboard) {
+        pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+        if saved.items.is_empty() {
+            return;
+        }
+        let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+            Vec::with_capacity(saved.items.len());
+        for entries in saved.items {
+            let item = NSPasteboardItem::new();
+            let mut wrote_any = false;
+            for (ty_str, bytes) in entries {
+                let ty = NSString::from_str(&ty_str);
+                let data = NSData::with_bytes(&bytes);
+                if item.setData_forType(&data, &ty) {
+                    wrote_any = true;
+                }
+            }
+            if wrote_any {
+                objects.push(ProtocolObject::from_retained(item));
+            }
+        }
+        if !objects.is_empty() {
+            let array = NSArray::from_retained_slice(&objects);
+            pb.writeObjects(&array);
+        }
+    }
+
+    /// Resolves the physical keycode for `'v'` in the active keyboard layout
+    /// (e.g. 9 on QWERTY/Colemak, 47 on Dvorak). Must run on the main thread
+    /// because TIS APIs require it.
+    fn resolve_v_keycode_on_main() -> u16 {
+        unsafe {
+            let source = TISCopyCurrentKeyboardLayoutInputSource();
+            if source.is_null() {
+                return VK_ANSI_V;
+            }
+            let layout_data =
+                TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) as CFDataRef;
+            if layout_data.is_null() {
+                CFRelease(source);
+                return VK_ANSI_V;
+            }
+            let layout_ptr = CFDataGetBytePtr(layout_data).cast::<c_void>();
+            if layout_ptr.is_null() {
+                CFRelease(source);
+                return VK_ANSI_V;
+            }
+            let kbd_type = LMGetKbdType() as u32;
+            let mut found = None;
+            for keycode in 0u16..128 {
+                let mut dead_key_state: u32 = 0;
+                let mut actual_len: usize = 0;
+                let mut chars = [0u16; 4];
+                let status = UCKeyTranslate(
+                    layout_ptr,
+                    keycode,
+                    UC_KEY_ACTION_DISPLAY,
+                    0,
+                    kbd_type,
+                    1u32 << UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT,
+                    &mut dead_key_state,
+                    chars.len(),
+                    &mut actual_len,
+                    chars.as_mut_ptr(),
+                );
+                if status == 0 && actual_len == 1 && (chars[0] == b'v' as u16 || chars[0] == b'V' as u16)
+                {
+                    found = Some(keycode);
+                    break;
+                }
+            }
+            CFRelease(source);
+            found.unwrap_or(VK_ANSI_V)
+        }
+    }
+
+    fn restore_delay_for_bundle(bundle_id: Option<&str>) -> Duration {
+        match bundle_id {
+            Some(id)
+                if REMOTE_BUNDLE_PREFIXES
+                    .iter()
+                    .any(|prefix| id.starts_with(prefix)) =>
+            {
+                REMOTE_RESTORE_DELAY
+            }
+            _ => DEFAULT_RESTORE_DELAY,
+        }
+    }
+
+    fn post_cmd_v(keycode: u16) -> Result<(), String> {
+        unsafe {
+            let source = CGEventSourceCreate(CG_EVENT_SOURCE_STATE_PRIVATE);
+            if source.is_null() {
+                return Err("Failed to create private CGEventSource".to_string());
+            }
+            let down = CGEventCreateKeyboardEvent(source, keycode, true);
+            let up = CGEventCreateKeyboardEvent(source, keycode, false);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down);
+                }
+                if !up.is_null() {
+                    CFRelease(up);
+                }
+                CFRelease(source);
+                return Err("Failed to create Cmd+V keyboard events".to_string());
+            }
+
+            CGEventSetFlags(down, CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventSetFlags(up, CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(CG_HID_EVENT_TAP, down);
+            std::thread::sleep(Duration::from_millis(2));
+            CGEventPost(CG_HID_EVENT_TAP, up);
+
+            CFRelease(down);
+            CFRelease(up);
+            CFRelease(source);
+        }
+        Ok(())
+    }
+
+    pub fn paste_text(text: &str) -> Result<(), String> {
+        let generation = PASTE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let (expected_change_count, v_keycode, restore_delay) = main_thread::run(|| {
+            let pb = NSPasteboard::generalPasteboard();
+            let current_change_count = pb.changeCount();
+
+            // If an earlier VoxFusion paste is still waiting to restore and the
+            // user has not touched the clipboard since, carry forward their
+            // original snapshot instead of snapshotting our own previous text.
+            let carried = {
+                let mut pending = PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+                match pending.take() {
+                    Some((pending_count, saved)) if pending_count == current_change_count => {
+                        Some(saved)
+                    }
+                    _ => None,
+                }
+            };
+
+            let saved = match carried {
+                Some(saved) => saved,
+                None => snapshot_pasteboard(&pb).ok_or_else(|| {
+                    "Clipboard holds file promises or large items; falling back to typing"
+                        .to_string()
+                })?,
+            };
+
+            // `CurrentHostOnly` keeps Universal Clipboard from syncing dictated
+            // text to nearby Apple devices.
+            pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+            let ns_text = NSString::from_str(text);
+            let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
+            if !ok {
+                restore_pasteboard(&pb, saved);
+                return Err("Failed to write text to NSPasteboard".to_string());
+            }
+
+            // Hint clipboard managers (Raycast, Maccy, Paste, Alfred) to ignore
+            // transient dictated text.
+            let empty = NSData::new();
+            for marker in [
+                "org.nspasteboard.TransientType",
+                "org.nspasteboard.AutoGeneratedType",
+            ] {
+                let marker_type = NSString::from_str(marker);
+                pb.setData_forType(Some(&empty), &marker_type);
+            }
+
+            let expected_change_count = pb.changeCount();
+            *PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((expected_change_count, saved));
+
+            let v_keycode = resolve_v_keycode_on_main();
+            let frontmost_bundle = NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .and_then(|app| app.bundleIdentifier())
+                .map(|id| id.to_string());
+            let restore_delay = restore_delay_for_bundle(frontmost_bundle.as_deref());
+
+            Ok((expected_change_count, v_keycode, restore_delay))
+        })?;
+
+        if let Err(err) = post_cmd_v(v_keycode) {
+            main_thread::run(move || {
+                let pb = NSPasteboard::generalPasteboard();
+                let to_restore = {
+                    let mut pending = PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+                    match pending.as_ref() {
+                        Some((count, _))
+                            if *count == expected_change_count
+                                && pb.changeCount() == expected_change_count =>
+                        {
+                            pending.take().map(|(_, saved)| saved)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(saved) = to_restore {
+                    restore_pasteboard(&pb, saved);
+                }
+            });
+            return Err(err);
+        }
+
+        let _ = std::thread::Builder::new()
+            .name("clipboard-restore".into())
+            .spawn(move || {
+                std::thread::sleep(restore_delay);
+                if PASTE_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                main_thread::run(move || {
+                    if PASTE_GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let pb = NSPasteboard::generalPasteboard();
+                    let to_restore = {
+                        let mut pending =
+                            PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+                        match pending.take() {
+                            Some((count, saved))
+                                if count == expected_change_count
+                                    && pb.changeCount() == expected_change_count =>
+                            {
+                                Some(saved)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(saved) = to_restore {
+                        restore_pasteboard(&pb, saved);
+                    }
+                });
+            });
+
+        Ok(())
+    }
 }

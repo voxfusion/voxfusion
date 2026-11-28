@@ -5,6 +5,7 @@ mod apps;
 mod audio;
 mod browser;
 mod db;
+mod engine_worker;
 mod hotkeys;
 mod media;
 mod microphones;
@@ -25,6 +26,9 @@ use crate::backend::{
     Transcription, TranscriptionCursor, TranscriptionPage, TranscriptionResult,
 };
 
+pub use engine_worker::{
+    evict as evict_engine_worker, run_if_asked as run_engine_worker_if_asked,
+};
 pub use hotkeys::resynchronize_system_keys;
 pub use media::{
     muffle_permission, restore_media_on_exit, run_permission_request_if_asked,
@@ -66,6 +70,7 @@ impl NativeBackend {
         #[cfg(target_os = "macos")]
         {
             crate::platform::accessibility_watcher::setup(&events);
+            crate::platform::memory_pressure::watch(engine_worker::evict);
             media::watch_audio_devices(&events);
             log::info!(target: "runtime", "macos_listeners_setup");
         }
@@ -170,7 +175,7 @@ impl Backend for NativeBackend {
         fallback_style: String,
         retain_recording: bool,
     ) -> CommandResult<TranscriptionResult> {
-        let result = whisper::transcribe_audio(
+        whisper::transcribe_audio(
             &self.db,
             &self.active_model,
             &audio_path,
@@ -178,10 +183,7 @@ impl Backend for NativeBackend {
             domain.as_deref(),
             &fallback_style,
             retain_recording,
-        );
-
-        crate::memory::release_free_pages();
-        result
+        )
     }
 
     fn discard_recording(&self, audio_path: &Path) -> CommandResult<()> {
@@ -190,6 +192,12 @@ impl Backend for NativeBackend {
 
     fn begin_shutdown(&self) {
         audio::begin_shutdown();
+        engine_worker::begin_shutdown();
+    }
+
+    fn warm_active_model(&self) {
+        let model_id = models::active_model_id(&self.active_model);
+        engine_worker::warm_model_async(self.active_model.clone(), model_id);
     }
 
     fn save_transcription(
@@ -262,8 +270,13 @@ impl Backend for NativeBackend {
     }
 
     fn download_model(&self, model_id: &str) -> CommandResult<()> {
-        self.runtime
-            .block_on(models::download_model(&self.events, model_id))
+        let result = self
+            .runtime
+            .block_on(models::download_model(&self.events, model_id));
+        if result.is_ok() && models::active_model_id(&self.active_model) == model_id {
+            engine_worker::warm_model_async(self.active_model.clone(), model_id.to_string());
+        }
+        result
     }
 
     fn cancel_model_download(&self, model_id: &str) -> CommandResult<()> {
@@ -341,6 +354,23 @@ impl Backend for NativeBackend {
 
     fn get_frontmost_app(&self) -> CommandResult<Option<FrontmostApp>> {
         Ok(apps::get_frontmost_app())
+    }
+
+    fn get_frontmost_app_fast(&self) -> CommandResult<Option<FrontmostApp>> {
+        Ok(apps::get_frontmost_app_fast())
+    }
+
+    fn get_browser_domain(&self, bundle_id: &str) -> CommandResult<Option<String>> {
+        let has_rules = self
+            .db
+            .conn
+            .lock()
+            .map(|conn| sites::has_any_site_rules(&conn))
+            .unwrap_or(false);
+        if !has_rules {
+            return Ok(None);
+        }
+        Ok(apps::get_browser_domain(bundle_id))
     }
 
     fn list_app_instructions(&self) -> CommandResult<Vec<AppInstruction>> {

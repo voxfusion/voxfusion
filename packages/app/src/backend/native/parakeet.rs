@@ -2,20 +2,28 @@
 //!
 //! whisper-rs cannot run Parakeet, so we drive the GGUF through the `crispasr`
 //! engine (CrispStrobe/CrispASR — a ggml/Metal C++ runtime, the same engine the
-//! `cstr/parakeet-tdt-0.6b-v3-GGUF` files target). We invoke its CLI as a
-//! subprocess: `crispasr -m <model.gguf> -f <audio.wav> -nt -np`, which prints
-//! the transcription (no timestamps) to stdout. The model backend is
-//! auto-detected from the GGUF metadata.
+//! `cstr/parakeet-tdt-0.6b-v3-GGUF` files target).
+//!
+//! Whenever `libcrispasr.1.dylib` is present alongside the `crispasr` binary
+//! (release bundles and `build-parakeet-engine.sh` installs), we run it inside
+//! our persistent pipe-isolated `--engine-worker` via `crispasr_session_*`,
+//! passing 16 kHz mono f32 PCM in memory (no temp WAV, no cold Metal reload).
+//! When only the CLI binary is present (for example `VOXFUSION_PARAKEET_BIN`
+//! overrides in development), we fall back to invoking `crispasr` directly.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use super::audio;
+use super::{audio, engine_worker, whisper};
 
 #[cfg(target_os = "windows")]
 const BIN_NAME: &str = "crispasr.exe";
 #[cfg(not(target_os = "windows"))]
 const BIN_NAME: &str = "crispasr";
+#[cfg(target_os = "macos")]
+const LIB_NAME: &str = "libcrispasr.1.dylib";
+#[cfg(not(target_os = "macos"))]
+const LIB_NAME: &str = "libcrispasr.so.1";
 
 /// Resolves the `crispasr` engine binary. Search order:
 /// 1. `VOXFUSION_PARAKEET_BIN` env override (absolute path)
@@ -39,6 +47,16 @@ fn resolve_binary() -> Option<PathBuf> {
         return Some(pb);
     }
     None
+}
+
+/// Resolves `libcrispasr.1.dylib` next to the active `crispasr` binary so our
+/// warm `--engine-worker` can call `crispasr_session_*` directly. Canonicalizes
+/// the path because macOS hardened-runtime programs refuse relative `dlopen` paths.
+pub fn resolve_library() -> Option<PathBuf> {
+    let bin = resolve_binary()?;
+    let lib = bin.parent()?.join(LIB_NAME);
+    lib.exists()
+        .then(|| std::fs::canonicalize(&lib).unwrap_or(lib))
 }
 
 /// Whether the engine binary exists at any known location. Checked before a
@@ -86,21 +104,52 @@ fn write_temp_wav_16k(audio_path: &Path, samples: &[f32]) -> Result<PathBuf, Str
     })
 }
 
+pub struct ParakeetOutput {
+    pub text: String,
+    pub warm: bool,
+    pub load_ms: u64,
+    pub infer_ms: u64,
+}
+
+/// The pinned `libcrispasr` (`2cb51b114a`) session API auto-chunks multilingual
+/// Parakeet audio past 20 s, whereas the `crispasr` CLI decodes up to 30 s in a
+/// single pass. Keep clips above 20 s on the CLI path to preserve the exact
+/// existing decode behavior.
+const WARM_SESSION_MAX_SAMPLES: usize = 20 * 16_000;
+
 /// Transcribes the given 16 kHz mono samples with the Parakeet GGUF at
-/// `model_path` via the `crispasr` engine. Returns the trimmed transcript.
+/// `model_path` via the warm `libcrispasr` worker when available (for clips
+/// up to 20 s), falling back to the `crispasr` CLI binary otherwise.
 pub fn transcribe(
     model_path: &Path,
     audio_path: &Path,
     samples: &[f32],
     dictionary: Option<&str>,
-) -> Result<String, String> {
+) -> Result<ParakeetOutput, String> {
+    let threads = whisper::optimal_thread_count();
+
+    // Fast path: persistent pipe worker calling `libcrispasr` in memory.
+    if samples.len() <= WARM_SESSION_MAX_SAMPLES {
+        match engine_worker::transcribe_parakeet(model_path, samples, dictionary, threads) {
+            Ok(Some(res)) => {
+                return Ok(ParakeetOutput {
+                    text: res.text,
+                    warm: res.warm,
+                    load_ms: res.load_ms,
+                    infer_ms: res.infer_ms,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!(target: "engine", "parakeet_worker_fallback error={err}");
+            }
+        }
+    }
+
+    // Fallback path: invoke the `crispasr` CLI subprocess directly.
     let binary = resolve_binary().ok_or_else(missing_engine_error)?;
     let wav_path = write_temp_wav_16k(audio_path, samples)?;
-
-    let thread_count = std::thread::available_parallelism()
-        .map(|count| count.get().saturating_sub(1).max(1))
-        .unwrap_or(4)
-        .to_string();
+    let t0 = std::time::Instant::now();
 
     let mut command = Command::new(&binary);
     #[cfg(target_os = "windows")]
@@ -110,12 +159,13 @@ pub fn transcribe(
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+        .stdin(Stdio::null())
         .arg("-m")
         .arg(model_path)
         .arg("-f")
         .arg(&wav_path)
         .arg("-t")
-        .arg(&thread_count)
+        .arg(threads.to_string())
         .arg("-nt") // no timestamps
         .arg("-np"); // print only the transcription
     if let Some(words) = dictionary.filter(|words| !words.trim().is_empty()) {
@@ -143,9 +193,10 @@ pub fn transcribe(
     }
 
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        return Err("Parakeet engine produced no transcription.".to_string());
-    }
-
-    Ok(text)
+    Ok(ParakeetOutput {
+        text,
+        warm: false,
+        load_ms: 0,
+        infer_ms: t0.elapsed().as_millis() as u64,
+    })
 }

@@ -31,6 +31,16 @@ pub fn run_migrations(conn: &rusqlite::Connection) -> Result<(), String> {
     Ok(())
 }
 
+pub fn has_any_site_rules(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM site_styles LIMIT 1) \
+             OR EXISTS(SELECT 1 FROM site_dictionary_words LIMIT 1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 pub fn fetch_site_dictionary_words(conn: &rusqlite::Connection, domain: &str) -> Option<String> {
     for group in domain_lookup_groups(domain) {
         let placeholders = std::iter::repeat_n("?", group.len())

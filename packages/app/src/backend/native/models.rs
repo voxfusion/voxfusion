@@ -80,6 +80,45 @@ const MODELS: &[ModelSpec] = &[
         recommended: true,
     },
     ModelSpec {
+        id: "whisper-large-v3-turbo-q8_0",
+        name: "Whisper Large v3 Turbo (Compact)",
+        engine: Engine::Whisper,
+        filename: "ggml-large-v3-turbo-q8_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q8_0.bin",
+        expected_size: Some(874_188_075),
+        sha256: Some("317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"),
+        size_label: "~874 MB",
+        languages: "99 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "whisper-small-q8_0",
+        name: "Whisper Small",
+        engine: Engine::Whisper,
+        filename: "ggml-small-q8_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q8_0.bin",
+        expected_size: Some(264_464_607),
+        sha256: Some("49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f"),
+        size_label: "~264 MB",
+        languages: "99 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "whisper-base",
+        name: "Whisper Base",
+        engine: Engine::Whisper,
+        filename: "ggml-base.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+        expected_size: Some(147_951_465),
+        sha256: Some("60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
+        size_label: "~148 MB",
+        languages: "99 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
         id: "parakeet-tdt-0.6b-v3",
         name: "Parakeet TDT 0.6B v3",
         engine: Engine::Parakeet,
@@ -91,6 +130,19 @@ const MODELS: &[ModelSpec] = &[
         expected_size: Some(745_121_600),
         sha256: Some("e8bc983c89342a1f36a5bfa1a7a2dc6fab8f9ebdc2e305738f36e3ff60cbc313"),
         size_label: "~745 MB",
+        languages: "25 European languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "parakeet-tdt-0.6b-v3-q5_0",
+        name: "Parakeet TDT 0.6B v3 (Compact)",
+        engine: Engine::Parakeet,
+        filename: "parakeet-tdt-0.6b-v3-q5_0.gguf",
+        url: "https://huggingface.co/cstr/parakeet-tdt-0.6b-v3-GGUF/resolve/815cc1bcb5cfb92f9cd0bbd22c7bc2f6e2d4ec13/parakeet-tdt-0.6b-v3-q5_0.gguf",
+        expected_size: Some(541_034_656),
+        sha256: Some("c0986aa678b2af5269ce2c852cf3ed9bb69e016e932fc8b0451a71a5995610a8"),
+        size_label: "~541 MB",
         languages: "25 European languages",
         experimental: false,
         recommended: false,
@@ -202,10 +254,12 @@ pub fn is_downloaded(model: &ModelSpec) -> bool {
 // 1. `ActiveModel.0`
 // 2. `TRANSCRIBING_MODELS`
 // 3. `ACTIVE_DOWNLOADS`
+// 4. `engine_worker::POOL`
 
 /// The transcription model currently in use. Mirrored to `<models>/active-model.txt`
 /// so the choice survives restarts and is readable from the transcription path.
-pub struct ActiveModel(pub Mutex<String>);
+#[derive(Clone)]
+pub struct ActiveModel(pub Arc<Mutex<String>>);
 
 /// Refcount of in-flight transcriptions per model id. Prevents removing a
 /// model file that a transcription started before the user switched models.
@@ -276,7 +330,7 @@ fn load_active_model_id() -> String {
 
 /// Builds the [`ActiveModel`] state during app setup.
 pub fn init_active_model() -> ActiveModel {
-    ActiveModel(Mutex::new(load_active_model_id()))
+    ActiveModel(Arc::new(Mutex::new(load_active_model_id())))
 }
 
 /// The active model id, defensively falling back to the default if the lock is
@@ -707,6 +761,12 @@ pub fn set_active_model(active: &ActiveModel, model_id: &str) -> Result<(), Stri
     fs::write(&file, model.id).map_err(|e| format!("Failed to persist model selection: {}", e))?;
     *guard = model.id.to_string();
     super::whisper::clear_cache();
+    drop(guard);
+
+    // Pre-warm the newly selected model in the background so the first
+    // dictation after switching (or finishing onboarding) hits a warm GPU.
+    super::engine_worker::evict("active_model_changed");
+    super::engine_worker::warm_model_async(active.clone(), model.id.to_string());
     Ok(())
 }
 
@@ -741,6 +801,13 @@ pub fn remove_model(active: &ActiveModel, model_id: &str) -> Result<u64, String>
                 "Cannot remove {} while it is downloading.",
                 model.name
             ));
+        }
+
+        // Release any mapped file descriptor in the warm worker for this model
+        // before unlinking so disk space is actually reclaimed without evicting
+        // an unrelated active model.
+        if let Ok(destination) = model_path(model) {
+            super::engine_worker::evict_model(&destination, "model_removed");
         }
 
         let mut freed: u64 = 0;
