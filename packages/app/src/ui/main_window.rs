@@ -578,27 +578,36 @@ pub fn open_main_window(
         crate::platform::drawables::keep_two(&*window);
         if let Some(hwnd) = crate::platform::window_icon::raw_hwnd(&*window) {
             let initial_dark = theme::palette(cx).dark;
+            let last_dark = std::rc::Rc::new(std::cell::Cell::new(initial_dark));
             cx.spawn(async move |_| {
                 crate::platform::window_icon::apply_to_hwnd(hwnd);
                 crate::platform::window_icon::set_dark_titlebar(hwnd, initial_dark);
             })
             .detach();
 
-            let sync_titlebar = move |window: &mut Window, cx: &mut App| {
-                theme::apply(window.appearance(), cx);
-                let dark = theme::palette(cx).dark;
-                cx.spawn(async move |_| {
-                    crate::platform::window_icon::set_dark_titlebar(hwnd, dark);
+            let appearance_dark = last_dark.clone();
+            window
+                .observe_window_appearance(move |window, cx| {
+                    theme::apply(window.appearance(), cx);
+                    let dark = theme::palette(cx).dark;
+                    appearance_dark.set(dark);
+                    cx.spawn(async move |_| {
+                        crate::platform::window_icon::set_dark_titlebar(hwnd, dark);
+                    })
+                    .detach();
                 })
                 .detach();
-            };
 
             window
-                .observe_window_appearance(sync_titlebar)
-                .detach();
-            window
                 .observe(&SettingsStore::entity(cx), cx, move |_, window, cx| {
-                    sync_titlebar(window, cx);
+                    theme::apply(window.appearance(), cx);
+                    let dark = theme::palette(cx).dark;
+                    if last_dark.replace(dark) != dark {
+                        cx.spawn(async move |_| {
+                            crate::platform::window_icon::set_dark_titlebar(hwnd, dark);
+                        })
+                        .detach();
+                    }
                 })
                 .detach();
         }

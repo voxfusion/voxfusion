@@ -210,6 +210,7 @@
 	"onboarding.privacyToggleLabel": "Condividi dati di utilizzo anonimi",
 	"onboarding.privacyToggleDescription": "Solo metadati — mai audio o trascrizioni.",
 	"voiceControl.transcriptionFailed": "Trascrizione non riuscita",
+	"voiceControl.unsupportedCpu": "CPU senza supporto AVX2",
 	"voiceControl.recordingFailed": "Registrazione non riuscita",
 	"voiceControl.typingFailed": "Impossibile digitare il testo",
 	"voiceControl.retry": "Riprova",

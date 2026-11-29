@@ -210,6 +210,7 @@
 	"onboarding.privacyToggleLabel": "分享匿名使用数据",
 	"onboarding.privacyToggleDescription": "仅元数据——绝不包含音频或转录内容。",
 	"voiceControl.transcriptionFailed": "转录失败",
+	"voiceControl.unsupportedCpu": "CPU 不支持 AVX2",
 	"voiceControl.recordingFailed": "录音失败",
 	"voiceControl.typingFailed": "无法输入文字",
 	"voiceControl.retry": "重试",

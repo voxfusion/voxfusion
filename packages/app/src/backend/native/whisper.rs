@@ -28,8 +28,31 @@ pub fn clear_cache() {
     }
 }
 
+/// Error returned when a Windows x64 build compiled with AVX2 Whisper kernels
+/// runs on a CPU that lacks those instructions.
+pub const UNSUPPORTED_CPU_ERROR: &str = "This CPU does not support the AVX2/FMA/F16C/BMI2 instructions required for local Whisper transcription on Windows.";
+
+#[cfg(target_os = "windows")]
+fn ensure_supported_windows_cpu() -> Result<(), String> {
+    #[cfg(all(target_arch = "x86_64", voxfusion_whisper_avx2))]
+    {
+        let supported = std::arch::is_x86_feature_detected!("sse4.2")
+            && std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("bmi2");
+        if !supported {
+            return Err(UNSUPPORTED_CPU_ERROR.to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn load_whisper_context(model_path: &Path) -> Result<Arc<WhisperContext>, String> {
+    ensure_supported_windows_cpu()?;
+
     if let Ok(guard) = WHISPER_CACHE.lock()
         && let Some(cached) = guard.as_ref()
         && cached.path == model_path

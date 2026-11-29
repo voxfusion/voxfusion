@@ -6,21 +6,18 @@ Builds VoxFusion for Windows and packages the portable ZIP and/or Inno Setup ins
 Mirrors packages/app/scripts/bundle-macos.sh for Windows builds.
 
 Usage:
-  pwsh packages/app/scripts/bundle-windows.ps1 [-Target <rust target>] [-DebugBuild]
-                                               [-Installer] [-Zip] [-Version <semver>]
+  pwsh packages/app/scripts/bundle-windows.ps1 [-DebugBuild] [-Installer] [-Zip]
 
-Output: packages/app/dist/<target>/
+Output: packages/app/dist/x86_64-pc-windows-msvc/
   VoxFusion/voxfusion-app.exe
   VoxFusion-windows-x64.zip        (with -Zip)
   VoxFusion-windows-x64-setup.exe  (with -Installer)
 #>
 [CmdletBinding()]
 param(
-    [string]$Target = "",
     [switch]$DebugBuild,
     [switch]$Installer,
-    [switch]$Zip,
-    [string]$Version = ""
+    [switch]$Zip
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,25 +26,22 @@ $AppDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $RepoRoot = (Resolve-Path (Join-Path $AppDir "..\..")).Path
 $CargoToml = Join-Path $AppDir "Cargo.toml"
 
-if (-not $Version) {
-    $match = Select-String -Path $CargoToml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-    if (-not $match) {
-        throw "Could not read version from $CargoToml"
-    }
-    $Version = $match.Matches[0].Groups[1].Value
+$match = Select-String -Path $CargoToml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $match) {
+    throw "Could not read version from $CargoToml"
 }
+$Version = $match.Matches[0].Groups[1].Value
 
 $Profile = if ($DebugBuild) { "debug" } else { "release" }
-$BuildArgs = @("build")
-$BuildDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $AppDir "target" }
-
-if ($Target) {
-    $BuildArgs += @("--target", $Target)
-    $BuildDir = Join-Path $BuildDir $Target
-    $OutTarget = $Target
+$OutTarget = "x86_64-pc-windows-msvc"
+$BuildArgs = @("build", "--target", $OutTarget)
+$PreviousTargetDir = $env:CARGO_TARGET_DIR
+if ($PreviousTargetDir) {
+    $BuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PreviousTargetDir)
 } else {
-    $OutTarget = "x86_64-pc-windows-msvc"
+    $BuildDir = Join-Path $AppDir "target"
 }
+$TargetBuildDir = Join-Path $BuildDir $OutTarget
 
 if (-not $DebugBuild) {
     $BuildArgs += "--release"
@@ -56,9 +50,64 @@ if (-not $DebugBuild) {
 $OutDir = Join-Path $AppDir (Join-Path "dist" $OutTarget)
 $StageDir = Join-Path $OutDir "VoxFusion"
 
+function Get-WhisperCaches {
+    param([string]$BuildRoot)
+    if (-not (Test-Path $BuildRoot)) { return @() }
+    # Cargo 1.100+ stores build script outputs under build/<crate>/<hash>/out;
+    # older Cargo versions use build/<crate>-<hash>/out.
+    $candidates = @()
+    $nestedDir = Join-Path $BuildRoot "whisper-rs-sys"
+    if (Test-Path $nestedDir) {
+        $candidates += Get-ChildItem -Path $nestedDir -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName "out\build\CMakeCache.txt" }
+    }
+    $candidates += Get-ChildItem -Path $BuildRoot -Directory -Filter "whisper-rs-sys-*" -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName "out\build\CMakeCache.txt" }
+    return @($candidates | Where-Object { Test-Path $_ })
+}
+
+function Test-WhisperCacheValid {
+    param(
+        [string]$CachePath,
+        [switch]$DebugMode
+    )
+    if (-not (Test-Path $CachePath)) { return $false }
+
+    $requiredPatterns = @(
+        "^GGML_NATIVE:BOOL=OFF$",
+        "^GGML_SSE42:BOOL=ON$",
+        "^GGML_AVX:BOOL=ON$",
+        "^GGML_AVX2:BOOL=ON$",
+        "^GGML_BMI2:BOOL=ON$",
+        "^GGML_AVX_VNNI:BOOL=OFF$",
+        "^GGML_AVX512:BOOL=OFF$",
+        "^GGML_AVX512_VBMI:BOOL=OFF$",
+        "^GGML_AVX512_VNNI:BOOL=OFF$",
+        "^GGML_AVX512_BF16:BOOL=OFF$",
+        "^CMAKE_C_FLAGS_RELEASE:STRING=.*(/O2|/Ox)",
+        "^CMAKE_CXX_FLAGS_RELEASE:STRING=.*(/O2|/Ox)"
+    )
+    if ($DebugMode) {
+        $requiredPatterns += @(
+            "^CMAKE_C_FLAGS_RELWITHDEBINFO:STRING=.*(/O2|/Ox)",
+            "^CMAKE_CXX_FLAGS_RELWITHDEBINFO:STRING=.*(/O2|/Ox)"
+        )
+    }
+    foreach ($pattern in $requiredPatterns) {
+        if (-not (Select-String -Path $CachePath -Pattern $pattern -Quiet)) {
+            return $false
+        }
+    }
+    return $true
+}
+
 Push-Location $AppDir
 try {
+    if ($PreviousTargetDir) {
+        $env:CARGO_TARGET_DIR = $BuildDir
+    }
     $env:VOXFUSION_REQUIRE_WINDOWS_ICON = "1"
+    $env:VOXFUSION_REQUIRE_AVX2 = "1"
     # Build portable x86-64 AVX2/FMA/F16C Whisper kernels rather than probing
     # the build host CPU. GitHub's windows-latest runners have AVX-512, which
     # causes whisper.cpp (GGML_NATIVE=ON) to emit ZMM instructions that crash
@@ -87,25 +136,23 @@ try {
 
     # whisper-rs-sys's build.rs does not emit cargo:rerun-if-env-changed for
     # GGML_* or CMAKE_* flags, so drop any stale cached whisper-rs-sys build
-    # that still has non-portable CPU flags or missing /O2 optimization.
-    $WhisperBuildRoot = Join-Path (Join-Path $BuildDir $Profile) "build"
-    if (Test-Path $WhisperBuildRoot) {
-        $StaleCaches = Get-ChildItem -Path $WhisperBuildRoot -Directory -Filter "whisper-rs-sys-*" -ErrorAction SilentlyContinue |
-            Where-Object {
-                $cache = Join-Path $_.FullName "out\build\CMakeCache.txt"
-                (Test-Path $cache) -and (
-                    (Select-String -Path $cache -Pattern "^(GGML_NATIVE|GGML_AVX512|GGML_AVX512_VBMI|GGML_AVX512_VNNI|GGML_AVX512_BF16|GGML_AVX_VNNI):BOOL=ON$" -Quiet) -or
-                    -not (Select-String -Path $cache -Pattern "^CMAKE_C_FLAGS_RELEASE:STRING=.*(/O2|/Ox)" -Quiet) -or
-                    -not (Select-String -Path $cache -Pattern "^CMAKE_CXX_FLAGS_RELEASE:STRING=.*(/O2|/Ox)" -Quiet)
-                )
+    # that does not match the required portable AVX2 + /O2 flags (including
+    # legacy pre-1.100 flat build dirs that `cargo clean -p` leaves behind).
+    $WhisperBuildRoot = Join-Path (Join-Path $TargetBuildDir $Profile) "build"
+    $ExistingCaches = Get-WhisperCaches $WhisperBuildRoot
+    $StaleCaches = @($ExistingCaches | Where-Object { -not (Test-WhisperCacheValid $_ -DebugMode:$DebugBuild) })
+    if ($StaleCaches.Count -gt 0) {
+        Write-Host "Cleaning stale whisper-rs-sys cache..."
+        foreach ($staleCache in $StaleCaches) {
+            # CMakeCache.txt sits at <entry>/out/build/CMakeCache.txt
+            $entryDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $staleCache))
+            if (Test-Path $entryDir) {
+                Remove-Item -Recurse -Force $entryDir
             }
-        if ($StaleCaches) {
-            Write-Host "Cleaning stale whisper-rs-sys cache..."
-            $CleanArgs = @("clean", "-p", "whisper-rs-sys")
-            if (-not $DebugBuild) { $CleanArgs += "--release" }
-            if ($Target) { $CleanArgs += @("--target", $Target) }
-            & cargo @CleanArgs
         }
+        $CleanArgs = @("clean", "-p", "whisper-rs-sys", "--target", $OutTarget)
+        if (-not $DebugBuild) { $CleanArgs += "--release" }
+        & cargo @CleanArgs
     }
 
     Write-Host "Building VoxFusion $Version ($Profile) with cargo $($BuildArgs -join ' ')"
@@ -114,27 +161,26 @@ try {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
 
-    # Verify the compiled whisper-rs-sys CMakeCache really disabled host-native
-    # / AVX-512 codegen AND kept MSVC /O2 optimization enabled.
-    if (Test-Path $WhisperBuildRoot) {
-        $WhisperCaches = Get-ChildItem -Path $WhisperBuildRoot -Directory -Filter "whisper-rs-sys-*" -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName "out\build\CMakeCache.txt" } |
-            Where-Object { Test-Path $_ }
-        foreach ($cache in $WhisperCaches) {
-            if (Select-String -Path $cache -Pattern "^(GGML_NATIVE|GGML_AVX512|GGML_AVX512_VBMI|GGML_AVX512_VNNI|GGML_AVX512_BF16|GGML_AVX_VNNI):BOOL=ON$" -Quiet) {
-                throw "Non-portable GGML CPU flags detected in ${cache}; refusing to package AVX-512/native binary."
-            }
-            if (-not (Select-String -Path $cache -Pattern "^CMAKE_C_FLAGS_RELEASE:STRING=.*(/O2|/Ox)" -Quiet) -or
-                -not (Select-String -Path $cache -Pattern "^CMAKE_CXX_FLAGS_RELEASE:STRING=.*(/O2|/Ox)" -Quiet)) {
-                throw "Missing /O2 optimization in ${cache}; refusing to package unoptimized Whisper build."
-            }
+    # Verify the compiled whisper-rs-sys CMakeCache exists and matches every
+    # required portable AVX2 + MSVC /O2 flag before packaging.
+    $WhisperCaches = Get-WhisperCaches $WhisperBuildRoot
+    if ($WhisperCaches.Count -eq 0) {
+        throw "No whisper-rs-sys CMakeCache.txt found under ${WhisperBuildRoot}; refusing to package unverified Whisper build."
+    }
+    foreach ($cache in $WhisperCaches) {
+        if (-not (Test-WhisperCacheValid $cache -DebugMode:$DebugBuild)) {
+            throw "Unexpected GGML/CMake flags in ${cache}; refusing to package unverified Whisper build."
         }
     }
 } finally {
+    Remove-Item Env:VOXFUSION_REQUIRE_AVX2 -ErrorAction SilentlyContinue
+    if ($PreviousTargetDir) {
+        $env:CARGO_TARGET_DIR = $PreviousTargetDir
+    }
     Pop-Location
 }
 
-$BuiltExe = Join-Path (Join-Path $BuildDir $Profile) "voxfusion-app.exe"
+$BuiltExe = Join-Path (Join-Path $TargetBuildDir $Profile) "voxfusion-app.exe"
 if (-not (Test-Path $BuiltExe)) {
     throw "Expected binary not found at $BuiltExe"
 }

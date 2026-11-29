@@ -462,36 +462,44 @@ jobs:
             throw "Expected version $($env:VERSION), got $($json.version)"
           }
 
-          # Start the installed GUI binary cleanly to verify embedded shaders and startup.
+          # Start the installed GUI binary cleanly to verify embedded shaders,
+          # DirectWrite initialization, and a visible VoxFusion main window.
           $env:VOXFUSION_APP_ID = "io.voxfusion.release-check"
           $logPath = Join-Path $env:LOCALAPPDATA "io.voxfusion.release-check\logs\voxfusion.log"
           if (Test-Path $logPath) { Remove-Item -Force $logPath }
           $appProc = Start-Process -FilePath $installedExe -PassThru
           $ready = $false
+          $hasMainWindow = $false
           for ($i = 0; $i -lt 60; $i++) {
             if ($appProc.HasExited) { break }
-            if ((Test-Path $logPath) -and (Select-String -Path $logPath -SimpleMatch "setup_completed" -Quiet)) {
-              $ready = $true
-              break
+            $appProc.Refresh()
+            if ($appProc.MainWindowHandle -ne [IntPtr]::Zero -and $appProc.MainWindowTitle -eq "VoxFusion") {
+              $hasMainWindow = $true
             }
+            if ((Test-Path $logPath) -and (Select-String -Path $logPath -SimpleMatch "[app][INFO] ready" -Quiet)) {
+              $ready = $true
+            }
+            if ($ready -and $hasMainWindow) { break }
             Start-Sleep -Milliseconds 500
           }
           Start-Sleep -Seconds 2
+          $appProc.Refresh()
           $stillRunning = -not $appProc.HasExited
+          $hasMainWindow = $stillRunning -and ($appProc.MainWindowHandle -ne [IntPtr]::Zero) -and ($appProc.MainWindowTitle -eq "VoxFusion")
           if ($stillRunning) {
             Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 500
           }
           $logContent = if (Test-Path $logPath) { Get-Content -Raw $logPath } else { "" }
           Write-Host "=== Windows release GUI smoke log ===`n$logContent"
-          if (-not $ready -or -not $stillRunning) {
-            throw "Installed Windows release app failed to start cleanly (ready=$ready stillRunning=$stillRunning exitCode=$($appProc.ExitCode))"
+          if (-not $ready -or -not $hasMainWindow -or -not $stillRunning) {
+            throw "Installed Windows release app failed to start cleanly (ready=$ready hasMainWindow=$hasMainWindow stillRunning=$stillRunning exitCode=$($appProc.ExitCode))"
           }
           if ($logContent -notmatch [regex]::Escape("cargo_package_version=$($env:VERSION)")) {
             throw "Expected cargo_package_version=$($env:VERSION) in log"
           }
-          if ($logContent -match "rust_panic|already borrowed") {
-            throw "Windows release GUI smoke log contained panic/borrow error"
+          if ($logContent -match "rust_panic|already borrowed|main_window_failed") {
+            throw "Windows release GUI smoke log contained panic/borrow/window error"
           }
 
           $unins = Join-Path $installedDir "unins000.exe"
@@ -593,7 +601,7 @@ jobs:
 
             ### Download
             - **macOS:** Download the DMG file below (Apple Silicon or Intel) and drag VoxFusion to your Applications folder. macOS builds are signed and notarized by Apple.
-            - **Windows (x64):** Download `VoxFusion-windows-x64-setup.exe` to install, or `VoxFusion-windows-x64.zip` for a portable build.
+            - **Windows (x64, AVX2/FMA/F16C/BMI2 CPU):** Download `VoxFusion-windows-x64-setup.exe` to install, or `VoxFusion-windows-x64.zip` for a portable build.
 
             ---
             Existing macOS users will receive this update automatically.
@@ -629,7 +637,7 @@ jobs:
 
             ### Download
             - **macOS:** Download the DMG file below (Apple Silicon or Intel) and drag VoxFusion to your Applications folder. macOS builds are signed and notarized by Apple.
-            - **Windows (x64):** Download `VoxFusion-windows-x64-setup.exe` to install, or `VoxFusion-windows-x64.zip` for a portable build.
+            - **Windows (x64, AVX2/FMA/F16C/BMI2 CPU):** Download `VoxFusion-windows-x64-setup.exe` to install, or `VoxFusion-windows-x64.zip` for a portable build.
 
             ---
             Existing macOS users will receive this update automatically.

@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(voxfusion_whisper_avx2)");
+
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
             embed_info_plist();
@@ -8,6 +10,10 @@ fn main() {
         }
         Ok("windows") => {
             embed_windows_resources();
+            println!("cargo:rerun-if-env-changed=VOXFUSION_REQUIRE_AVX2");
+            if std::env::var("VOXFUSION_REQUIRE_AVX2").as_deref() == Ok("1") {
+                println!("cargo:rustc-cfg=voxfusion_whisper_avx2");
+            }
         }
         _ => {}
     }

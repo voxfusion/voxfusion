@@ -371,33 +371,41 @@ jobs:
           }
           Write-Host "Microphones report: $(Get-Content -Raw $micReport)"
 
-          # Start the installed GUI binary cleanly (catches embedded-shader or DirectWrite startup issues).
+          # Start the installed GUI binary cleanly (catches embedded-shader,
+          # DirectWrite, or main-window creation issues).
           $env:VOXFUSION_APP_ID = "io.voxfusion.ci"
           $logPath = Join-Path $env:LOCALAPPDATA "io.voxfusion.ci\logs\voxfusion.log"
           if (Test-Path $logPath) { Remove-Item -Force $logPath }
           $appProc = Start-Process -FilePath $installedExe -PassThru
           $ready = $false
+          $hasMainWindow = $false
           for ($i = 0; $i -lt 60; $i++) {
             if ($appProc.HasExited) { break }
-            if ((Test-Path $logPath) -and (Select-String -Path $logPath -SimpleMatch "setup_completed" -Quiet)) {
-              $ready = $true
-              break
+            $appProc.Refresh()
+            if ($appProc.MainWindowHandle -ne [IntPtr]::Zero -and $appProc.MainWindowTitle -eq "VoxFusion") {
+              $hasMainWindow = $true
             }
+            if ((Test-Path $logPath) -and (Select-String -Path $logPath -SimpleMatch "[app][INFO] ready" -Quiet)) {
+              $ready = $true
+            }
+            if ($ready -and $hasMainWindow) { break }
             Start-Sleep -Milliseconds 500
           }
           Start-Sleep -Seconds 2
+          $appProc.Refresh()
           $stillRunning = -not $appProc.HasExited
+          $hasMainWindow = $stillRunning -and ($appProc.MainWindowHandle -ne [IntPtr]::Zero) -and ($appProc.MainWindowTitle -eq "VoxFusion")
           if ($stillRunning) {
             Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 500
           }
           $logContent = if (Test-Path $logPath) { Get-Content -Raw $logPath } else { "" }
           Write-Host "=== Windows GUI smoke log ===`n$logContent"
-          if (-not $ready -or -not $stillRunning) {
-            throw "Installed Windows app failed to start cleanly (ready=$ready stillRunning=$stillRunning exitCode=$($appProc.ExitCode))"
+          if (-not $ready -or -not $hasMainWindow -or -not $stillRunning) {
+            throw "Installed Windows app failed to start cleanly (ready=$ready hasMainWindow=$hasMainWindow stillRunning=$stillRunning exitCode=$($appProc.ExitCode))"
           }
-          if ($logContent -match "rust_panic|already borrowed") {
-            throw "Windows GUI smoke log contained panic/borrow error"
+          if ($logContent -match "rust_panic|already borrowed|main_window_failed") {
+            throw "Windows GUI smoke log contained panic/borrow/window error"
           }
 
           $unins = Join-Path $installedDir "unins000.exe"

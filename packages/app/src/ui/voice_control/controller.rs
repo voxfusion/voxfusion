@@ -47,6 +47,7 @@ const TRANSCRIPTION_CREATED_DELAY: Duration = Duration::from_millis(1000);
 
 const RECORDING_FAILED: &str = "voiceControl.recordingFailed";
 const TRANSCRIPTION_FAILED: &str = "voiceControl.transcriptionFailed";
+const UNSUPPORTED_CPU: &str = "voiceControl.unsupportedCpu";
 const TYPING_FAILED: &str = "voiceControl.typingFailed";
 
 /// The window the overlay needs for the current state.
@@ -1155,7 +1156,9 @@ impl VoiceController {
             Ok(result) => result,
             Err(error) => {
                 log::error!(target: "voice", "transcription_failed error={error}");
-                let keep_for_retry = retention.allowed()
+                let unsupported_cpu = error == crate::backend::native::UNSUPPORTED_CPU_ERROR;
+                let keep_for_retry = !unsupported_cpu
+                    && retention.allowed()
                     && cx.update(|cx| SettingsStore::get(cx).save_transcription_history);
                 let retry = if keep_for_retry {
                     Some(Retry {
@@ -1169,10 +1172,15 @@ impl VoiceController {
                     }
                     None
                 };
+                let message = if unsupported_cpu {
+                    UNSUPPORTED_CPU
+                } else {
+                    TRANSCRIPTION_FAILED
+                };
                 return Self::show_error(
                     this,
                     cx,
-                    TRANSCRIPTION_FAILED,
+                    message,
                     TRANSCRIPTION_ERROR_HIDE,
                     retry,
                 )

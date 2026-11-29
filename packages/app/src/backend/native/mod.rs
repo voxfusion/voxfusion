@@ -31,6 +31,7 @@ pub use media::{
     try_request_muffle_permission,
 };
 pub use microphones::report as microphones_report;
+pub use whisper::UNSUPPORTED_CPU_ERROR;
 
 pub struct NativeBackend {
     events: EventSender,
