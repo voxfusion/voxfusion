@@ -211,5 +211,15 @@
 	"update.newVersion": "Версия",
 	"update.downloading": "Загрузка обновления...",
 	"update.ignore": "Пропустить",
-	"update.downloadAndRestart": "Загрузить и перезапустить"
+	"update.downloadAndRestart": "Загрузить и перезапустить",
+	"settings.textCleanup": "Очистка текста",
+	"settings.textCleanupDescription": "Дополнительная локальная обработка текста на устройстве — убирает слова-паразиты, повторы и оговорки и применяет стили к любой модели распознавания.",
+	"settings.cleanupUnavailable": "Недоступно",
+	"settings.cleanupRequiresMacos": "Локальная очистка текста требует macOS 13.3 или новее.",
+	"settings.cleanupEngineMissing": "Движок llama-server для локальной очистки текста отсутствует в этой сборке. Переустановите VoxFusion или запустите packages/app/scripts/fetch-llama-engine.sh в режиме разработки.",
+	"settings.modelStylesWhisperOrCleanup": "Стили работают с Whisper или при включённой локальной очистке текста.",
+	"style.cleanupTitle": "Локальная очистка текста",
+	"style.cleanupDescription": "Локально удаляет слова-паразиты, повторы и оговорки и применяет деловой и разговорный стиль к любой модели распознавания.",
+	"style.cleanupDownloadNote": "Разовая загрузка ({{size}}). Работает офлайн для EN, DE, ES, FR, ZH, RU, JA.",
+	"style.agentsWhisperOnly": "Стиль «Агенты» работает только с Whisper. С локальной очисткой текста работают «По умолчанию», «Деловой» и «Разговорный»."
 }

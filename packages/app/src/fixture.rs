@@ -281,6 +281,7 @@ impl Backend for FixtureBackend {
         &self,
         _audio_path: PathBuf,
         _bundle_id: Option<String>,
+        _app_name: Option<String>,
         _domain: Option<String>,
         _fallback_style: String,
         _retain_recording: bool,
@@ -505,7 +506,7 @@ impl Backend for FixtureBackend {
                 .iter_mut()
                 .find(|model| model.id == model_id)
                 .ok_or_else(|| format!("Unknown model: {model_id}"))?;
-            if model.active {
+            if model.kind == ModelKind::Transcription && model.active {
                 return Err(format!(
                     "Cannot remove {} while it is the active model. Select another model first.",
                     model.name

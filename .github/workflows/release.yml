@@ -91,6 +91,13 @@ jobs:
           PARAKEET_ARCH=x86_64 PARAKEET_BUILD_DIR=/tmp/crispasr-x86_64 \
             bash packages/app/scripts/build-parakeet-engine.sh "$GITHUB_WORKSPACE/engine-staging/x86_64-apple-darwin"
 
+      # Fetch the pinned llama-server engine used for optional local text
+      # cleanup (isolated in Contents/Resources/bin/llama/).
+      - name: Fetch llama-server engine
+        run: |
+          LLAMA_ARCH=arm64 bash packages/app/scripts/fetch-llama-engine.sh "$GITHUB_WORKSPACE/llama-staging/aarch64-apple-darwin"
+          LLAMA_ARCH=x86_64 bash packages/app/scripts/fetch-llama-engine.sh "$GITHUB_WORKSPACE/llama-staging/x86_64-apple-darwin"
+
       - name: Import Apple Developer Certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -145,14 +152,16 @@ jobs:
         run: |
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             bash scripts/bundle-macos.sh --target "$target" \
-              --engine-dir "$GITHUB_WORKSPACE/engine-staging/$target" --dmg --updater
+              --engine-dir "$GITHUB_WORKSPACE/engine-staging/$target" \
+              --llama-dir "$GITHUB_WORKSPACE/llama-staging/$target" \
+              --dmg --updater
           done
 
-      # Belt and braces: assert the engine made it into both app bundles.
-      - name: Verify bundled Parakeet engine
+      # Belt and braces: assert both engines made it into both app bundles.
+      - name: Verify bundled engines
         run: |
           verify_engine() {
-            local target="$1" arch="$2" app_path engine
+            local target="$1" arch="$2" app_path engine llama
             app_path=$(find "packages/app/dist/$target" -maxdepth 1 -name "*.app" -type d | head -1)
             engine="$app_path/Contents/Resources/bin/crispasr"
             if [ ! -f "$engine" ]; then
@@ -162,6 +171,15 @@ jobs:
             lipo -archs "$engine" | grep -qw "$arch"
             codesign --verify --verbose=2 "$engine"
             echo "Bundled engine OK ($arch): $engine"
+
+            llama="$app_path/Contents/Resources/bin/llama/llama-server"
+            if [ ! -f "$llama" ]; then
+              echo "::error::llama-server engine missing from $app_path"
+              exit 1
+            fi
+            lipo -archs "$llama" | grep -qw "$arch"
+            codesign --verify --verbose=2 "$llama"
+            echo "Bundled llama-server OK ($arch): $llama"
           }
           verify_engine aarch64-apple-darwin arm64
           verify_engine x86_64-apple-darwin x86_64
@@ -409,11 +427,15 @@ jobs:
           Select-String -Path Cargo.toml -Pattern '^version'
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Fetch llama-server engine (Windows)
+        run: |
+          pwsh packages/app/scripts/fetch-llama-engine.ps1 -DestDir "$env:GITHUB_WORKSPACE\llama-staging-win"
+
       - name: Build Windows installer and portable bundle
         env:
           VOXFUSION_RELEASE_BUILD: "1"
         run: |
-          pwsh packages/app/scripts/bundle-windows.ps1 -Installer -Zip
+          pwsh packages/app/scripts/bundle-windows.ps1 -LlamaDir "$env:GITHUB_WORKSPACE\llama-staging-win" -Installer -Zip
 
       - name: Verify Windows release bundle
         run: |
@@ -449,6 +471,10 @@ jobs:
             if (-not (Test-Path $dllPath)) {
               throw "Missing bundled Visual C++ runtime DLL: $dllPath"
             }
+          }
+          $installedLlama = Join-Path $installedDir "bin\llama\llama-server.exe"
+          if (-not (Test-Path $installedLlama)) {
+            throw "Missing bundled llama-server engine: $installedLlama"
           }
 
           $report = Join-Path $env:RUNNER_TEMP "win-permissions.json"

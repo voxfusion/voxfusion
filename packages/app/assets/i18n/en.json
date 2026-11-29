@@ -211,5 +211,15 @@
 	"update.newVersion": "Version",
 	"update.downloading": "Downloading update...",
 	"update.ignore": "Ignore",
-	"update.downloadAndRestart": "Download & Restart"
+	"update.downloadAndRestart": "Download & Restart",
+	"settings.textCleanup": "Text Cleanup",
+	"settings.textCleanupDescription": "Optionally clean up transcripts on-device — removes filler words, repeats, and spoken self-corrections, and applies styles to every transcription model.",
+	"settings.cleanupUnavailable": "Unavailable",
+	"settings.cleanupRequiresMacos": "Local Text Cleanup requires macOS 13.3 or later.",
+	"settings.cleanupEngineMissing": "The llama-server engine required for local text cleanup is missing from this build. Reinstall VoxFusion, or run packages/app/scripts/fetch-llama-engine.sh in development.",
+	"settings.modelStylesWhisperOrCleanup": "Styles apply with Whisper, or with Local Text Cleanup enabled.",
+	"style.cleanupTitle": "Local Text Cleanup",
+	"style.cleanupDescription": "Removes filler words, repeats, and spoken self-corrections on-device, and applies Professional and Casual tones to every transcription model.",
+	"style.cleanupDownloadNote": "One-time local download ({{size}}). Works offline in EN, DE, ES, FR, ZH, RU, JA.",
+	"style.agentsWhisperOnly": "Agents style only applies to Whisper models. With Local Text Cleanup enabled, Default, Professional, and Casual apply."
 }

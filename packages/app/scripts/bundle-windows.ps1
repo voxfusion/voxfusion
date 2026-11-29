@@ -6,7 +6,7 @@ Builds VoxFusion for Windows and packages the portable ZIP and/or Inno Setup ins
 Mirrors packages/app/scripts/bundle-macos.sh for Windows builds.
 
 Usage:
-  pwsh packages/app/scripts/bundle-windows.ps1 [-DebugBuild] [-Installer] [-Zip]
+  pwsh packages/app/scripts/bundle-windows.ps1 [-DebugBuild] [-LlamaDir <dir>] [-Installer] [-Zip]
 
 Output: packages/app/dist/x86_64-pc-windows-msvc/
   VoxFusion/voxfusion-app.exe
@@ -16,6 +16,7 @@ Output: packages/app/dist/x86_64-pc-windows-msvc/
 [CmdletBinding()]
 param(
     [switch]$DebugBuild,
+    [string]$LlamaDir = "",
     [switch]$Installer,
     [switch]$Zip
 )
@@ -214,14 +215,34 @@ $CrtDirs += "$env:SystemRoot\System32"
 
 $RequiredCrtDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
 $OptionalCrtDlls = @("msvcp140_1.dll", "msvcp140_2.dll", "concrt140.dll")
+$BundledCrtPaths = @()
 foreach ($dll in ($RequiredCrtDlls + $OptionalCrtDlls)) {
     $src = $CrtDirs | ForEach-Object { Join-Path $_ $dll } | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($src) {
         Copy-Item -Force $src (Join-Path $StageDir $dll)
+        $BundledCrtPaths += $src
         Write-Host "Bundled CRT DLL: $src"
     } elseif ($RequiredCrtDlls -contains $dll) {
         throw "Required Visual C++ runtime DLL '$dll' not found in: $($CrtDirs -join '; ')"
     }
+}
+
+if ($LlamaDir) {
+    if (-not (Test-Path $LlamaDir)) {
+        throw "Llama engine directory not found: $LlamaDir"
+    }
+    $LlamaStageDir = Join-Path $StageDir "bin\llama"
+    New-Item -ItemType Directory -Force -Path $LlamaStageDir | Out-Null
+    Copy-Item -Force -Path (Join-Path $LlamaDir "*") -Destination $LlamaStageDir
+    # Windows searches the child executable's directory (not the parent
+    # VoxFusion directory) for app-local Visual C++ CRT DLLs.
+    foreach ($crt in $BundledCrtPaths) {
+        Copy-Item -Force $crt (Join-Path $LlamaStageDir (Split-Path -Leaf $crt))
+    }
+    if (-not (Test-Path (Join-Path $LlamaStageDir "llama-server.exe"))) {
+        throw "llama-server.exe missing from $LlamaStageDir"
+    }
+    Write-Host "Bundled llama-server engine into $LlamaStageDir"
 }
 
 $LicenseFile = Join-Path $RepoRoot "LICENSE"

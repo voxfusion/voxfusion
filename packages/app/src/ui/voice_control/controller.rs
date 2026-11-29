@@ -604,9 +604,16 @@ impl VoiceController {
         self.pending_domain = None;
         let lifecycle = self.lifecycle.clone();
         let pending = self.pending.clone();
-        // Pre-warm the active model in parallel so model load & Metal shader
-        // init overlap with the user speaking.
-        backend::call(cx, |backend| backend.warm_active_model()).detach();
+        // Pre-warm the active model (and the cleanup model when enabled) in
+        // parallel so model load & Metal shader init overlap with speech.
+        let cleanup_enabled = SettingsStore::get(cx).text_cleanup_enabled;
+        backend::call(cx, move |backend| {
+            backend.warm_active_model();
+            if cleanup_enabled {
+                backend.warm_cleanup_model();
+            }
+        })
+        .detach();
         // Fast NSWorkspace lookup (<0.1 ms, no AppleScript) so we open the mic
         // immediately without clipping the user's first word.
         let frontmost = backend::call(cx, |backend| backend.get_frontmost_app_fast());
@@ -1189,6 +1196,7 @@ impl VoiceController {
                 let result = backend.transcribe_audio(
                     audio_path.clone(),
                     target.bundle_id,
+                    target.app_name,
                     target.domain,
                     style,
                     retain_recording,

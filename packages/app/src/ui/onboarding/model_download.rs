@@ -14,7 +14,7 @@ use super::transition::Tween;
 use crate::analytics;
 use crate::backend::{
     self, AppEvent, CommandResult, DOWNLOAD_CANCELLED_ERROR, DOWNLOAD_IN_PROGRESS_ERROR,
-    ModelDownloadProgress, ModelInfo, command_error,
+    ModelDownloadProgress, ModelInfo, ModelKind, command_error,
 };
 use crate::events;
 use crate::ui::download_format::{format_eta, format_mb};
@@ -173,7 +173,9 @@ impl ModelDownloadStep {
     fn show_models(&mut self, models: Vec<ModelInfo>, cx: &mut Context<Self>) {
         self.models = models
             .into_iter()
-            .filter(|model| model.available && !model.experimental)
+            .filter(|model| {
+                model.kind == ModelKind::Transcription && model.available && !model.experimental
+            })
             .collect();
 
         let active = self.models.iter().find(|model| model.active);
@@ -617,7 +619,7 @@ impl ModelDownloadStep {
                     this.choose(model_id.clone(), cx);
                 }))
             })
-            .child(model_summary(model, cx))
+            .child(model_summary(model, false, cx))
             .child(div().flex_shrink_0().size_4().when(selected, |mark| {
                 mark.child(icon("check").size_4().text_color(p.ac))
             }))

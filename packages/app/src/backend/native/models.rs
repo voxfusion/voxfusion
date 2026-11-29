@@ -7,17 +7,19 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use crate::backend::{
-    AppEvent, DEFAULT_MODEL_ID, DOWNLOAD_CANCELLED_ERROR, DOWNLOAD_IN_PROGRESS_ERROR, EventSender,
-    ModelDownloadProgress, ModelInfo,
+    AppEvent, CLEANUP_MODEL_ID, DEFAULT_MODEL_ID, DOWNLOAD_CANCELLED_ERROR,
+    DOWNLOAD_IN_PROGRESS_ERROR, EventSender, ModelDownloadProgress, ModelInfo, ModelKind,
 };
 
-/// Speech-to-text engine that backs a model. Each engine has its own
-/// inference path in [`super::whisper::transcribe_audio`].
+/// Inference engine that backs a model. Speech-to-text models run in
+/// [`super::whisper::transcribe_audio`]; cleanup models run in
+/// [`super::cleanup`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Whisper,
     Parakeet,
     Qwen3,
+    Llama,
 }
 
 impl Engine {
@@ -26,15 +28,24 @@ impl Engine {
             Engine::Whisper => "whisper",
             Engine::Parakeet => "parakeet",
             Engine::Qwen3 => "qwen3",
+            Engine::Llama => "llama",
+        }
+    }
+
+    pub fn kind(self) -> ModelKind {
+        match self {
+            Engine::Whisper | Engine::Parakeet | Engine::Qwen3 => ModelKind::Transcription,
+            Engine::Llama => ModelKind::Cleanup,
         }
     }
 
     /// Whether this build can run the engine: Whisper is compiled in, while
-    /// Parakeet and Qwen3-ASR run through the bundled `crispasr` engine.
+    /// Parakeet/Qwen3-ASR use `crispasr` and cleanup models use `llama-server`.
     pub fn is_available(self) -> bool {
         match self {
             Engine::Whisper => true,
             Engine::Parakeet | Engine::Qwen3 => super::parakeet::engine_available(),
+            Engine::Llama => super::cleanup::engine_available(),
         }
     }
 }
@@ -174,6 +185,21 @@ const MODELS: &[ModelSpec] = &[
         sha256: Some("f63771c02dfa486d9399d41ab6ab8cd2d8ca24e077cd32130ea1f67f4fd8dade"),
         size_label: "~631 MB",
         languages: "30 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: CLEANUP_MODEL_ID,
+        name: "Spokenly Cleanup 1",
+        engine: Engine::Llama,
+        filename: "spokenly-cleanup-1-q8_0.gguf",
+        // Fine-tuned Qwen3-0.6B-Base dictation cleanup model (Apache 2.0),
+        // run via the bundled llama-server sidecar (`super::cleanup`).
+        url: "https://huggingface.co/spokenly/cleanup-1-gguf/resolve/79936c95e5c0ea9162ae7a435e64cb3127020e36/cleanup-1-q8_0.gguf",
+        expected_size: Some(639_442_784),
+        sha256: Some("66509e0fe1578d2ac4b0773c79a6c83e8d6f218618dfe11e4532beacd999b6e8"),
+        size_label: "~639 MB",
+        languages: "7 languages (EN, DE, ES, FR, ZH, RU, JA)",
         experimental: false,
         recommended: false,
     },
@@ -343,18 +369,41 @@ pub fn begin_transcription(
     Ok((model, path, guard))
 }
 
+/// Marks the local text cleanup model as in-use so `remove_model` cannot
+/// delete it while a cleanup request is running, and returns its path if
+/// downloaded.
+pub fn begin_cleanup() -> Result<(&'static ModelSpec, PathBuf, TranscriptionGuard), String> {
+    let model = find_model(CLEANUP_MODEL_ID)
+        .ok_or_else(|| "Cleanup model is not registered.".to_string())?;
+    let guard = {
+        let mut in_use = TRANSCRIBING_MODELS.lock().map_err(|e| e.to_string())?;
+        *in_use.entry(model.id.to_string()).or_insert(0) += 1;
+        TranscriptionGuard {
+            model_id: model.id.to_string(),
+        }
+    };
+
+    if !is_downloaded(model) {
+        return Err("Cleanup model is not downloaded.".to_string());
+    }
+    let path = model_path(model)?;
+    Ok((model, path, guard))
+}
+
 fn active_model_file() -> Result<PathBuf, String> {
     Ok(get_models_dir()?.join("active-model.txt"))
 }
 
 /// Reads the persisted active model id, falling back to the default when it is
-/// missing or no longer a known model.
+/// missing, no longer known, or not a transcription model.
 fn load_active_model_id() -> String {
     active_model_file()
         .ok()
         .and_then(|path| fs::read_to_string(path).ok())
         .map(|raw| raw.trim().to_string())
-        .filter(|id| find_model(id).is_some())
+        .filter(|id| {
+            find_model(id).is_some_and(|model| model.engine.kind() == ModelKind::Transcription)
+        })
         .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string())
 }
 
@@ -750,13 +799,14 @@ pub fn list_models(active: &ActiveModel) -> Vec<ModelInfo> {
             id: model.id.to_string(),
             name: model.name.to_string(),
             engine: model.engine.as_str().to_string(),
+            kind: model.engine.kind(),
             size_label: model.size_label.to_string(),
             languages: model.languages.to_string(),
             experimental: model.experimental,
             recommended: model.recommended,
             available: model.engine.is_available(),
             downloaded: is_downloaded(model),
-            active: model.id == active_id,
+            active: model.engine.kind() == ModelKind::Transcription && model.id == active_id,
             has_files: has_model_files(model),
             disk_size_bytes: Some(disk_size_bytes(model)),
             downloading: active_downloads.contains(model.id),
@@ -766,6 +816,13 @@ pub fn list_models(active: &ActiveModel) -> Vec<ModelInfo> {
 
 pub fn set_active_model(active: &ActiveModel, model_id: &str) -> Result<(), String> {
     let model = find_model(model_id).ok_or_else(|| format!("Unknown model: {}", model_id))?;
+
+    if model.engine.kind() != ModelKind::Transcription {
+        return Err(format!(
+            "{} is a text cleanup model and cannot be selected as the transcription model.",
+            model.name
+        ));
+    }
 
     if model.experimental {
         return Err(format!(
@@ -810,7 +867,7 @@ pub fn remove_model(active: &ActiveModel, model_id: &str) -> Result<u64, String>
 
     let freed = {
         let active_guard = active.0.lock().map_err(|e| e.to_string())?;
-        if *active_guard == model.id {
+        if model.engine.kind() == ModelKind::Transcription && *active_guard == model.id {
             return Err(format!(
                 "Cannot remove {} while it is the active model. Select another model first.",
                 model.name
@@ -837,7 +894,14 @@ pub fn remove_model(active: &ActiveModel, model_id: &str) -> Result<u64, String>
         // before unlinking so disk space is actually reclaimed without evicting
         // an unrelated active model.
         if let Ok(destination) = model_path(model) {
-            super::engine_worker::evict_model(&destination, "model_removed");
+            match model.engine.kind() {
+                ModelKind::Transcription => {
+                    super::engine_worker::evict_model(&destination, "model_removed");
+                }
+                ModelKind::Cleanup => {
+                    super::cleanup::evict_model(&destination, "model_removed")?;
+                }
+            }
         }
 
         let mut freed: u64 = 0;
@@ -869,6 +933,9 @@ pub fn remove_model(active: &ActiveModel, model_id: &str) -> Result<u64, String>
 
 pub async fn download_model(events: &EventSender, model_id: &str) -> Result<(), String> {
     let model = find_model(model_id).ok_or_else(|| format!("Unknown model: {}", model_id))?;
+    if model.engine == Engine::Llama && !super::cleanup::os_supported() {
+        return Err("Local Text Cleanup requires macOS 13.3 or later.".to_string());
+    }
     download_model_file(events, model).await
 }
 
