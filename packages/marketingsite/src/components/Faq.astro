@@ -28,8 +28,8 @@ const items = faqItems(t);
 </div>
 
 <style>
-	.faq { max-width: 760px; }
-	.faq-title { margin-bottom: 20px; color: #8a8a8a; font-size: 11px; font-weight: 400; letter-spacing: .14em; text-transform: uppercase; }
+	.faq { max-width: 760px; margin-inline: auto; }
+	.faq-title { margin-bottom: 24px; color: #8a8a8a; font-size: 11px; font-weight: 400; letter-spacing: .14em; text-transform: uppercase; text-align: center; }
 
 	.faq-list { border-top: 1px solid #262626; }
 	.faq-item { border-bottom: 1px solid #262626; interpolate-size: allow-keywords; }
@@ -46,7 +46,7 @@ const items = faqItems(t);
 	.faq-item::details-content { block-size: 0; overflow: clip; opacity: 0; transition: block-size .3s var(--ease-out), opacity .3s, content-visibility .3s allow-discrete; }
 	.faq-item[open]::details-content { block-size: auto; opacity: 1; }
 
-	.faq-contact { display: inline-block; margin-top: 28px; padding-bottom: 3px; border-bottom: 1px solid #3a3a3a; color: #a8a8a8; font-size: 12px; transition: color .2s, border-color .2s; }
+	.faq-contact { display: block; width: fit-content; margin: 32px auto 0; padding-bottom: 3px; border-bottom: 1px solid #3a3a3a; color: #a8a8a8; font-size: 12px; transition: color .2s, border-color .2s; }
 	.faq-contact:hover { color: #fff; border-color: #ff6b3d; }
 
 	@media (max-width: 540px) {

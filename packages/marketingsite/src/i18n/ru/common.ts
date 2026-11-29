@@ -1,7 +1,7 @@
 export const common = {
-	"meta.title": "VoxFusion - Free Offline Dictation and Voice to Text for Mac",
+	"meta.title": "VoxFusion - Free Offline Dictation for Mac and Windows",
 	"meta.description":
-		"VoxFusion is free, open-source dictation software for Mac. Hold a key to speak. VoxFusion types your words in any app, and speech recognition runs offline.",
+		"VoxFusion is free, open-source dictation software for macOS and Windows. Hold a key to speak. VoxFusion types your words in any app, and speech recognition runs offline.",
 
 	"nav.download": "Download",
 	"nav.github": "GitHub",

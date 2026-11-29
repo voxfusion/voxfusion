@@ -1,15 +1,15 @@
 export const terms = {
 	"terms.title": "Terms of Use",
 	"terms.meta.description":
-		"Read the VoxFusion Terms of Use for macOS. Learn about the MIT License, permitted use, and your rights as a user.",
-	"terms.lastUpdated": "Last updated: May 11, 2026",
+		"Read the VoxFusion Terms of Use for macOS and Windows. Learn about the MIT License, permitted use, and your rights as a user.",
+	"terms.lastUpdated": "Last updated: November 29, 2026",
 	"terms.intro":
 		"These Terms of Use (“Terms”) govern use of VoxFusion (“Service”) between Individual Entrepreneur Grigoriy Alekseevich Tokarev (“Rights Holder”) and the user (“User”). VoxFusion is a local-first application, and all voice transcription runs on the User’s device. The Rights Holder never receives or stores the User’s audio or transcribed text. These Terms follow the Civil Code of the Russian Federation and Law of the Russian Federation No. 2300-1 dated February 7, 1992 “On Consumer Protection.”",
 	"terms.section1.title": "1. Subject of the agreement",
 	"terms.section1.p1":
 		"1.1. The Rights Holder grants the User a non-exclusive license to use the Service under these Terms (Article 1235 of the Civil Code of the Russian Federation).",
 	"terms.section1.p2":
-		"1.2. The Service converts voice recordings into text on macOS devices, and transcription runs locally on the User’s device.",
+		"1.2. The Service converts voice recordings into text on macOS and Windows devices, and transcription runs locally on the User’s device.",
 	"terms.section1.p3":
 		"1.3. When the User starts to use the Service, the User accepts these Terms (Article 438 of the Civil Code of the Russian Federation).",
 	"terms.section2.title": "2. Conditions of use",
@@ -43,7 +43,7 @@ export const terms = {
 	"terms.section6.p1":
 		"6.1. These Terms take effect when the User starts to use the Service and remain in force indefinitely.",
 	"terms.section6.p2":
-		"6.2. The Rights Holder can stop access to the Service if the User violates these Terms.",
+		"6.2. Rights to use the software are governed by the MIT License included with the source code; because VoxFusion runs locally with no accounts or servers, the Rights Holder has no technical means to remotely disable a local installation.",
 	"terms.section6.p3":
 		"6.3. To stop use of the Service at any time, remove the app from your device.",
 	"terms.section7.title": "7. Dispute resolution",
@@ -51,7 +51,7 @@ export const terms = {
 		"7.1. The parties resolve all disputes through negotiations. If negotiations fail, a court at the Rights Holder’s location resolves the dispute under Russian law.",
 	"terms.section8.title": "8. Final provisions",
 	"terms.section8.p1":
-		"8.1. The Rights Holder can amend these Terms and notifies the User through the Service or by email at least 14 days before the changes take effect.",
+		"8.1. The Rights Holder can amend these Terms. We publish the current version on this page with the date of the latest update.",
 	"terms.section8.p2": "8.2. The laws of the Russian Federation govern these Terms.",
 	"terms.section8.p3": "8.3. Contact the Rights Holder at hello@voxfusion.io.",
 } as const;

@@ -20,8 +20,9 @@ const {
 } = Astro.props;
 const site = Astro.site ?? new URL("https://voxfusion.io");
 const canonicalUrl = new URL(Astro.url.pathname, site).toString();
-const imageUrl = new URL("/og.png?v=2026-10-03", site).toString();
-const imageAlt = "VoxFusion: you talk, it types. Free offline dictation for Mac.";
+const imageUrl = new URL("/og.png?v=2026-11-29", site).toString();
+const imageAlt =
+	"VoxFusion: offline dictation in any app. Free, open-source voice to text for Mac and Windows.";
 const ogLocales: Partial<Record<string, string>> = {
 	en: "en_US",
 	ru: "ru_RU",

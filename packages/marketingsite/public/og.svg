@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
 	<title id="title">VoxFusion</title>
-	<desc id="desc">You talk. It types. In any Mac app. Free, open-source dictation that runs on your Mac.</desc>
+	<desc id="desc">Offline dictation in any app. Free, open-source dictation for Mac and Windows.</desc>
 	<defs>
 		<pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
 			<path d="M48 0H0v48" fill="none" stroke="#1b1b1b" stroke-width="2"/>
@@ -18,11 +18,11 @@
 		<text x="104" y="132" font-size="26" font-weight="700" letter-spacing="2.6"><tspan fill="#ff3e00">[</tspan><tspan fill="#e6e6e6">VOX</tspan><tspan fill="#6f6f6f">FUSION</tspan><tspan fill="#ff3e00">]</tspan></text>
 		<text x="1096" y="132" fill="#7a7a7a" font-size="20" text-anchor="end" letter-spacing="1">voxfusion.io</text>
 		<g font-size="76" font-weight="600" letter-spacing="-3.8">
-			<text x="100" y="262" fill="#f2f2f2">You talk.</text>
-			<text x="100" y="346" fill="#f2f2f2">It types.</text>
-			<text x="100" y="430" fill="#ff4d19">In any Mac app.</text>
+			<text x="100" y="262" fill="#f2f2f2">Offline</text>
+			<text x="100" y="346" fill="#f2f2f2">dictation</text>
+			<text x="100" y="430" fill="#ff4d19">in any app.</text>
 		</g>
-		<text x="104" y="508" fill="#a0a0a0" font-size="25">Free, open-source dictation that runs on your Mac.</text>
+		<text x="104" y="508" fill="#a0a0a0" font-size="25">Free, open-source dictation for Mac and Windows.</text>
 	</g>
 	<path d="M824 276v56M848 238v132M872 260v88M896 197v214M920 242v124M944 166v276M968 220v168M992 186v236M1016 250v108M1040 211v186M1064 265v78M1088 240v128" fill="none" stroke="#ff4d19" stroke-width="12"/>
 </svg>

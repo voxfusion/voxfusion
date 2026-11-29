@@ -31,6 +31,7 @@ interface Props {
 	ctaLabel?: string;
 	bodyClass?: string;
 	showFooter?: boolean;
+	overlayNav?: boolean;
 }
 
 const {
@@ -44,6 +45,7 @@ const {
 	ctaLabel,
 	bodyClass,
 	showFooter = true,
+	overlayNav = false,
 } = Astro.props;
 const t = useTranslations(lang);
 const home = getLocalizedPath("/", lang);
@@ -63,7 +65,7 @@ const home = getLocalizedPath("/", lang);
 </head>
 <body class={bodyClass}>
 
-	<nav class="nav">
+	<nav class:list={["nav", { "nav-overlay": overlayNav }]} data-nav>
 		<div class="nav-inner">
 			<a href={home} class="logo">
 				<span class="logo-bracket">[</span>VOX<span class="logo-accent">FUSION</span><span class="logo-bracket">]</span>
@@ -80,6 +82,19 @@ const home = getLocalizedPath("/", lang);
 
 	{showFooter && <Footer lang={lang} />}
 	<Umami />
+	{overlayNav && (
+		<script is:inline>
+			(() => {
+				const nav = document.querySelector("[data-nav]");
+				if (!nav) return;
+				const update = () => {
+					nav.dataset.scrolled = window.scrollY > 120 ? "true" : "false";
+				};
+				update();
+				window.addEventListener("scroll", update, { passive: true });
+			})();
+		</script>
+	)}
 </body>
 </html>
 
@@ -143,9 +158,24 @@ const home = getLocalizedPath("/", lang);
 		left: 0;
 		right: 0;
 		z-index: 100;
-		border-bottom: 1px solid #222;
-		background: rgba(10, 10, 10, 0.92);
-		backdrop-filter: blur(12px);
+		border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+		background: rgba(10, 10, 10, 0.82);
+		backdrop-filter: blur(16px);
+		-webkit-backdrop-filter: blur(16px);
+		transition: opacity 0.28s var(--ease-out), transform 0.28s var(--ease-out);
+	}
+
+	.nav-overlay {
+		opacity: 0;
+		transform: translateY(-100%);
+		pointer-events: none;
+	}
+
+	.nav-overlay[data-scrolled="true"],
+	.nav-overlay:focus-within {
+		opacity: 1;
+		transform: translateY(0);
+		pointer-events: auto;
 	}
 
 	.nav-inner {
@@ -196,9 +226,21 @@ const home = getLocalizedPath("/", lang);
 	::selection { background: #ff4d19; color: #0a0a0a; }
 	a:focus-visible, button:focus-visible { outline: 2px solid #ff7045; outline-offset: 5px; }
 
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
+	}
+
 	@media (prefers-reduced-motion: reduce) {
 		html { scroll-behavior: auto; }
-		.logo-bracket { transition: none; }
+		.logo-bracket, .nav { transition: none; }
 	}
 	@media (max-width: 1050px) { .nav-inner { padding-inline: 28px; } }
 	@media (max-width: 540px) { .nav-inner { padding: 18px 20px; } .logo { font-size: 13px; } .nav-link { margin-left: 20px; font-size: 10px; } }

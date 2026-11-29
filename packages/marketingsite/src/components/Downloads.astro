@@ -13,46 +13,35 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 
 <main class="downloads">
 	<div class="downloads-container">
-		<div class="section-header">
-			<span class="section-number">01</span>
-			<h2 class="section-title">DOWNLOADS</h2>
-			<div class="section-line"></div>
-		</div>
-
-		<div class="section-intro">
-			<h1 class="downloads-title">{t("downloads.title")}</h1>
-			<p class="downloads-subtitle">{t("downloads.subtitle")}</p>
-		</div>
+		<h1 class="sr-only">{t("downloads.title")}</h1>
 
 		<div class="platform-section">
 			<div class="platform-header">
-				<svg class="platform-icon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+				<svg class="platform-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
 					<path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.8-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"/>
 				</svg>
-				<span class="platform-name">{t("downloads.macos.title")}</span>
+				<h2 class="platform-name">{t("downloads.macos.title")}</h2>
 			</div>
 
 			<div class="download-grid">
 				<div class="download-card">
-					<div class="card-index">01</div>
 					<div class="card-content">
 						<h3 class="card-title">{t("downloads.macos.latest")}</h3>
 						<p class="card-description">{t("downloads.macos.latest.description")}</p>
 					</div>
 					<a href={`${baseUrl}/VoxFusion-latest.dmg`} class="download-btn" aria-label="Download VoxFusion for Apple Silicon, DMG" data-umami-event="download_dmg" data-umami-event-variant="apple_silicon">
-						<span class="btn-icon">↓</span>
+						<span class="btn-icon" aria-hidden="true">↓</span>
 						<span>.dmg</span>
 					</a>
 				</div>
 
 				<div class="download-card">
-					<div class="card-index">02</div>
 					<div class="card-content">
 						<h3 class="card-title">{t("downloads.macos.intel")}</h3>
 						<p class="card-description">{t("downloads.macos.intel.description")}</p>
 					</div>
 					<a href={`${baseUrl}/VoxFusion-latest-intel.dmg`} class="download-btn secondary" aria-label="Download VoxFusion for Intel, DMG" data-umami-event="download_dmg" data-umami-event-variant="intel">
-						<span class="btn-icon">↓</span>
+						<span class="btn-icon" aria-hidden="true">↓</span>
 						<span>.dmg</span>
 					</a>
 				</div>
@@ -62,47 +51,44 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 
 		<div class="platform-section">
 			<div class="platform-header">
-				<svg class="platform-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+				<svg class="platform-icon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
 					<path d="M3 5.55 10.65 4.5v7.05H3V5.55zm0 12.9 7.65 1.05v-7.05H3v6zm8.55 1.17L21 21v-8.55h-9.45v7.17zm0-15.24v7.17H21V3l-9.45 1.38z"/>
 				</svg>
-				<span class="platform-name">{t("downloads.windows.title")}</span>
+				<h2 class="platform-name">{t("downloads.windows.title")}</h2>
 			</div>
 
 			<div class="download-grid">
 				<div class="download-card">
-					<div class="card-index">01</div>
 					<div class="card-content">
 						<h3 class="card-title">{t("downloads.windows.installer")}</h3>
 						<p class="card-description">{t("downloads.windows.installer.description")}</p>
 					</div>
 					<a href={`${baseUrl}/VoxFusion-latest-windows-x64-setup.exe`} class="download-btn" aria-label="Download VoxFusion installer for Windows x64, EXE" data-umami-event="download_exe" data-umami-event-variant="windows_x64_installer">
-						<span class="btn-icon">↓</span>
+						<span class="btn-icon" aria-hidden="true">↓</span>
 						<span>.exe</span>
 					</a>
 				</div>
 
 				<div class="download-card">
-					<div class="card-index">02</div>
 					<div class="card-content">
 						<h3 class="card-title">{t("downloads.windows.portable")}</h3>
 						<p class="card-description">{t("downloads.windows.portable.description")}</p>
 					</div>
 					<a href={`${baseUrl}/VoxFusion-latest-windows-x64.zip`} class="download-btn secondary" aria-label="Download VoxFusion portable archive for Windows x64, ZIP" data-umami-event="download_zip" data-umami-event-variant="windows_x64_portable">
-						<span class="btn-icon">↓</span>
+						<span class="btn-icon" aria-hidden="true">↓</span>
 						<span>.zip</span>
 					</a>
 				</div>
 			</div>
 			<p class="downloads-hint"><span aria-hidden="true">[i]</span> {t("downloads.windows.hint")}</p>
 		</div>
-
 	</div>
 </main>
 
 <style>
 	.downloads {
-		padding: 140px 32px 120px;
-		min-height: 80vh;
+		padding: 136px 40px 128px;
+		min-height: 82vh;
 		position: relative;
 		z-index: 1;
 	}
@@ -112,56 +98,12 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 		margin: 0 auto;
 	}
 
-	.section-header {
-		display: flex;
-		align-items: center;
-		gap: 20px;
-		margin-bottom: 48px;
-	}
-
-	.section-number {
-		font-size: 12px;
-		color: #ff3e00;
-		font-weight: 700;
-		font-family: var(--font-mono);
-	}
-
-	.section-title {
-		font-size: 12px;
-		text-transform: uppercase;
-		letter-spacing: 0.2em;
-		color: #999;
-		font-family: var(--font-mono);
-	}
-
-	.section-line {
-		flex: 1;
-		height: 1px;
-		background: #222;
-	}
-
-	.section-intro {
+	.platform-section {
 		margin-bottom: 64px;
 	}
 
-	.downloads-title {
-		font-size: clamp(32px, 5vw, 48px);
-		font-weight: 700;
-		letter-spacing: -0.02em;
-		margin-bottom: 16px;
-		font-family: var(--font-mono);
-	}
-
-	.downloads-subtitle {
-		font-size: 14px;
-		color: #888;
-		line-height: 1.8;
-		max-width: 560px;
-		font-family: var(--font-mono);
-	}
-
-	.platform-section {
-		margin-bottom: 56px;
+	.platform-section:last-child {
+		margin-bottom: 0;
 	}
 
 	.platform-header {
@@ -169,20 +111,20 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 		align-items: center;
 		gap: 12px;
 		margin-bottom: 24px;
-		padding-bottom: 16px;
+		padding-bottom: 14px;
 		border-bottom: 1px solid #222;
 	}
 
 	.platform-icon {
-		color: #ff3e00;
+		color: #ff4d19;
 	}
 
 	.platform-name {
-		font-size: 14px;
+		font-size: 13px;
 		font-weight: 600;
 		text-transform: uppercase;
-		letter-spacing: 0.1em;
-		color: #e0e0e0;
+		letter-spacing: 0.14em;
+		color: #e6e6e6;
 		font-family: var(--font-mono);
 	}
 
@@ -190,37 +132,34 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 20px;
-		background: transparent;
 	}
 
 	.downloads-hint {
 		display: flex;
 		gap: 12px;
-		margin-top: 24px;
+		margin-top: 20px;
 		font-size: 12px;
-		color: #888;
+		color: var(--text-3);
 		line-height: 1.8;
 	}
 
 	.downloads-hint span {
-		color: #ff3e00;
+		color: #ff4d19;
 		flex-shrink: 0;
 	}
 
 	.download-card {
-		background: #111;
-		padding: 32px;
-		border: 1px solid #383838;
+		background: #0f0f0f;
+		padding: 28px 32px;
+		border: 1px solid #262626;
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: 20px;
+		transition: border-color 0.2s;
 	}
 
-	.card-index {
-		font-size: 11px;
-		color: #ff3e00;
-		font-weight: 700;
-		font-family: var(--font-mono);
+	.download-card:hover {
+		border-color: #3a3a3a;
 	}
 
 	.card-content {
@@ -228,15 +167,16 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 	}
 
 	.card-title {
-		font-size: 22px;
+		font-size: 20px;
 		font-weight: 500;
 		margin-bottom: 8px;
+		color: #efefef;
 		font-family: var(--font-mono);
 	}
 
 	.card-description {
 		font-size: 13px;
-		color: #999;
+		color: var(--text-2);
 		line-height: 1.7;
 		font-family: var(--font-mono);
 	}
@@ -245,70 +185,82 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 12px;
-		padding: 14px 28px;
-		background: #ff3e00;
-		color: #000;
-		border: 1px solid #ff3e00;
+		gap: 10px;
+		padding: 14px 24px;
+		background: #0a0a0a;
+		color: #ff4d19;
+		border: 1px solid #ff4d19;
+		box-shadow: 4px 4px 0 #7a2409;
 		font-size: 13px;
 		text-transform: uppercase;
 		letter-spacing: 0.1em;
 		font-weight: 600;
-		transition: all 0.2s;
+		transition: background 0.2s, color 0.2s, border-color 0.2s, transform 0.12s, box-shadow 0.12s;
 		text-decoration: none;
 		font-family: var(--font-mono);
 	}
 
 	.download-btn:hover {
-		background: #fff;
-		border-color: #fff;
+		background: #ff4d19;
+		color: #090909;
+	}
+
+	.download-btn:active {
+		transform: translate(3px, 3px);
+		box-shadow: 1px 1px 0 #7a2409;
 	}
 
 	.download-btn.secondary {
 		background: transparent;
-		color: #888;
+		color: #b8b8b8;
 		border: 1px solid #333;
+		box-shadow: none;
 	}
 
 	.download-btn.secondary:hover {
+		background: transparent;
 		color: #fff;
-		border-color: #999;
+		border-color: #888;
+	}
+
+	.download-btn.secondary:active {
+		transform: none;
+		box-shadow: none;
 	}
 
 	.btn-icon {
 		font-size: 16px;
 	}
 
+	@media (max-width: 1050px) {
+		.downloads {
+			padding-inline: 28px;
+		}
+	}
+
 	@media (max-width: 768px) {
 		.downloads {
-			padding: 120px 24px 80px;
+			padding: 116px 24px 80px;
 		}
 
 		.download-grid {
 			grid-template-columns: 1fr;
 		}
-
-		.downloads-subtitle {
-			font-size: 13px;
-		}
-
-		.section-header {
-			margin-bottom: 32px;
-		}
-
-		.section-intro {
-			margin-bottom: 48px;
-		}
 	}
 
-	@media (max-width: 600px) {
+	@media (max-width: 540px) {
 		.downloads {
-			padding: 100px 20px 60px;
+			padding: 104px 20px 64px;
 		}
 
 		.download-card {
 			padding: 24px;
 		}
+	}
 
+	@media (prefers-reduced-motion: reduce) {
+		.download-card, .download-btn {
+			transition: none;
+		}
 	}
 </style>

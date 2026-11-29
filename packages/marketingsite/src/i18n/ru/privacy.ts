@@ -1,10 +1,10 @@
 export const privacy = {
 	"privacy.title": "Privacy Policy",
 	"privacy.meta.description":
-		"Read the VoxFusion Privacy Policy. Transcription runs on your Mac, and we never collect, transmit, or store your audio or transcribed text on any server.",
+		"Read the VoxFusion Privacy Policy. Transcription runs on your device, and we never collect, transmit, or store your audio or transcribed text on any server.",
 	"privacy.lastUpdated": "Last updated: November 29, 2026",
 	"privacy.intro":
-		"VoxFusion is a local-first application, and voice transcription runs on your Mac. We do not collect, transmit, or store your audio recordings or transcribed text on any server. This Privacy Policy explains the limited data we process. This Policy follows Federal Law No. 152-FZ dated July 27, 2006 “On Personal Data” and other applicable laws of the Russian Federation.",
+		"VoxFusion is a local-first application, and voice transcription runs on your Mac or Windows PC. We do not collect, transmit, or store your audio recordings or transcribed text on any server. This Privacy Policy explains the limited data we process. This Policy follows Federal Law No. 152-FZ dated July 27, 2006 “On Personal Data” and other applicable laws of the Russian Federation.",
 	"privacy.section1.title": "1. General provisions",
 	"privacy.section1.p1":
 		"1.1. The personal data operator is Individual Entrepreneur Grigoriy Alekseevich Tokarev (the “Operator”).",
@@ -14,7 +14,7 @@ export const privacy = {
 		"1.3. Use of the Service constitutes the User’s unconditional acceptance of this Policy.",
 	"privacy.section2.title": "2. What we do NOT collect",
 	"privacy.section2.p1":
-		"2.1. Audio recordings stay on your device. Your Mac processes and stores your microphone audio locally, and VoxFusion never uploads or transmits it to the Operator.",
+		"2.1. Audio recordings stay on your device. Your device processes and stores your microphone audio locally, and VoxFusion never uploads or transmits it to the Operator.",
 	"privacy.section2.p2":
 		"2.2. VoxFusion stores transcribed text only on your device. The app never sends this text to the Operator, and the Operator cannot read it.",
 	"privacy.section2.p3":
@@ -22,9 +22,9 @@ export const privacy = {
 	"privacy.section2.p4": "2.4. We do not require an account, email, or any sign-up.",
 	"privacy.section3.title": "3. What we do process",
 	"privacy.section3.p1":
-		"3.1. The app sends pseudonymous product-usage events (such as feature usage, app version, OS version, and crash reports) to PostHog in the European Union. These events contain metadata only, with no audio, no transcribed text, and no dictated content. Your audio recordings and transcriptions never leave your device.",
+		"3.1. Release builds send pseudonymous product-usage events (such as page views, feature usage, and app version) to PostHog in the European Union. These events contain metadata only, with no audio, no transcribed text, no dictated content, and no crash reports (errors are logged only on your device). Your audio recordings and transcriptions never leave your device.",
 	"privacy.section3.p2":
-		"3.2. To count unique installations, the app stores a random pseudonymous identifier (a “distinct_id”) in local storage on your device. The app does not derive this identifier from your name, email, or other identity data, and we never link it to you.",
+		"3.2. To count unique installations, the app stores a random pseudonymous identifier (a “distinct_id”) in a local analytics_id file inside the app’s data folder on your device. The app does not derive this identifier from your name, email, or other identity data, and we never link it to you.",
 	"privacy.section3.p3":
 		"3.3. VoxFusion respects Do Not Track. Set the DO_NOT_TRACK=1 environment variable to disable app analytics and automatic background update checks; the website respects your browser’s Do Not Track setting.",
 	"privacy.section3.p4":
@@ -52,14 +52,14 @@ export const privacy = {
 		"6.4. The Operator discloses data to authorized government authorities when Russian law requires disclosure.",
 	"privacy.section7.title": "7. Data retention",
 	"privacy.section7.p1":
-		"7.1. VoxFusion saves audio recordings locally on your device alongside the transcription history. The app keeps only the latest 20 recordings and deletes older recordings automatically after each successful transcription. The app keeps any recording from a failed transcription so you can retry it. Recordings never leave your device.",
+		"7.1. By default, VoxFusion saves audio recordings locally on your device alongside the transcription history, keeping only the latest 20 recordings and deleting older recordings automatically after each successful transcription. It also keeps a recording from a failed transcription so you can retry it. You can turn off saving new transcriptions and recordings at any time in Settings → Privacy → Save transcription history; while off, temporary recordings are discarded immediately after transcription (including failed attempts). Recordings never leave your device.",
 	"privacy.section7.p2":
 		"7.2. Transcribed text and dictionary entries stay on your device until you delete them. The Operator holds no copy.",
 	"privacy.section7.p3":
 		"7.3. We keep analytics events for up to 12 months from the date of receipt.",
 	"privacy.section8.title": "8. User rights",
 	"privacy.section8.p1":
-		"8.1. Because we do not store your audio or transcriptions, delete them directly on your device. Delete one entry on the Home screen to remove that transcription and its recording. To remove every transcription and recording, open Settings → Privacy → Clear History. Wait until any active dictation finishes before you clear history, because the app keeps the active recording and saves its transcription when it finishes. If you remove the app alone, local data stays on disk. To remove all local data, also delete the ~/Library/Application Support/io.voxfusion.app folder.",
+		"8.1. Because we do not store your audio or transcriptions, delete them directly on your device. Delete one entry on the Home screen to remove that transcription and its recording. To remove every transcription and recording, open Settings → Privacy → Clear History. Wait until any active dictation finishes before you clear history, because if history saving is enabled the app keeps the active recording and saves its transcription when it finishes. If you remove the app alone, local data stays on disk. To remove all local data, delete ~/Library/Application Support/io.voxfusion.app and ~/Library/Logs/io.voxfusion.app on macOS, or %LOCALAPPDATA%\\io.voxfusion.app on Windows.",
 	"privacy.section8.p2":
 		"8.2. You can request access to, correction of, or deletion of personal data that the Operator processes, and you can withdraw consent at any time. Send requests to hello@voxfusion.io.",
 	"privacy.section9.title": "9. Policy changes",
