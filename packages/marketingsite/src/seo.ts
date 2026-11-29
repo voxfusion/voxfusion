@@ -9,7 +9,7 @@ export function softwareApplicationSchema(description: string) {
 		url: SITE_URL,
 		downloadUrl: `${SITE_URL}/download/`,
 		image: `${SITE_URL}/og.png`,
-		operatingSystem: "macOS",
+		operatingSystem: "macOS, Windows",
 		applicationCategory: "UtilitiesApplication",
 		offers: {
 			"@type": "Offer",
