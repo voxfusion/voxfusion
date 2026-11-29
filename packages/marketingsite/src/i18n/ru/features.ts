@@ -12,5 +12,5 @@ export const features = {
 		"Add names and custom terms globally, or for specific apps and sites, so VoxFusion spells them correctly.",
 	"features.private.label": "Private",
 	"features.private.text":
-		"Your audio and text stay on your Mac. Usage analytics are optional and never include what you dictate.",
+		"Your audio and text stay on your Mac. Usage analytics respect DO_NOT_TRACK and never include what you dictate.",
 } as const;

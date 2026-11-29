@@ -1,4 +1,4 @@
-//! Step 7: a place to try dictation before finishing. The instructions sit
+//! Step 6: a place to try dictation before finishing. The instructions sit
 //! beside a chat-like panel whose input receives the transcription.
 
 use gpui_kit::{
@@ -422,7 +422,7 @@ impl Render for LearningStep {
                     .mb_8()
                     .type_sm()
                     .text_color(p.ac)
-                    .child(text("[STEP_07] > TRY_IT_OUT").tracking_wider().center()),
+                    .child(text("[STEP_06] > TRY_IT_OUT").tracking_wider().center()),
             )
             .child(
                 div().mb_2().type_xl().text_color(p.txt_primary).child(

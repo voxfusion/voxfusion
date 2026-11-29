@@ -1,12 +1,9 @@
-//! Anonymous usage analytics, sent to PostHog only while the setting allows
-//! it.
+//! Anonymous usage analytics, sent to PostHog unless Do Not Track is set.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use gpui_kit::{App, Global};
 use serde_json::{Map, Value, json};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -20,7 +17,7 @@ const CAPTURE_PATH: &str = "/i/v0/e/";
 
 /// Holds the random identifier that tells one installation's events from
 /// another's. It is created with the first event that is sent, so opting out
-/// before that leaves no identifier behind.
+/// via `DO_NOT_TRACK` leaves no identifier behind.
 const DISTINCT_ID_FILE: &str = "analytics_id";
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,9 +26,29 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// development, CI and QA builds would each count as another user.
 const RELEASE_BUILD: bool = option_env!("VOXFUSION_RELEASE_BUILD").is_some();
 
+/// Returns whether the Console Do Not Track (`DO_NOT_TRACK`) environment
+/// variable asks the app not to send telemetry or non-essential background
+/// network requests.
+pub fn do_not_track() -> bool {
+    let Some(value) = std::env::var_os("DO_NOT_TRACK") else {
+        return false;
+    };
+    let Some(text) = value.to_str() else {
+        return !value.is_empty();
+    };
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
 struct Analytics {
-    /// The setting, shared with the sending thread.
-    enabled: Arc<AtomicBool>,
     events: mpsc::Sender<Event>,
 }
 
@@ -43,10 +60,19 @@ struct Event {
     captured_at: DateTime<Utc>,
 }
 
-/// Starts analytics with the user's choice from the settings, and follows
-/// the setting from then on. Events captured before this are dropped, since
-/// the choice is not known yet.
+/// Starts analytics unless Do Not Track, a prior saved opt-out, or a
+/// non-release / isolated profile disables it.
 pub fn init(cx: &mut App) {
+    if do_not_track() {
+        log::info!(target: "analytics", "disabled_by_do_not_track");
+        return;
+    }
+
+    if SettingsStore::legacy_analytics_opted_out(cx) {
+        log::info!(target: "analytics", "disabled_by_legacy_setting");
+        return;
+    }
+
     // A profile of its own (`VOXFUSION_APP_ID`) is a test run, such as CI's
     // and the release check's launches of a published build. Its fresh
     // identifier would show up as a new user.
@@ -54,33 +80,20 @@ pub fn init(cx: &mut App) {
         return;
     }
 
-    let settings = SettingsStore::entity(cx);
-    let enabled = Arc::new(AtomicBool::new(
-        settings.read(cx).settings().analytics_enabled,
-    ));
     let (events, queue) = mpsc::channel();
 
-    cx.observe(&settings, {
-        let enabled = enabled.clone();
-        move |settings, cx| {
-            let allowed = settings.read(cx).settings().analytics_enabled;
-            enabled.store(allowed, Ordering::Relaxed);
-        }
-    })
-    .detach();
-
     let spawned = thread::Builder::new().name("analytics".into()).spawn({
-        let enabled = enabled.clone();
         let endpoint = format!("{POSTHOG_HOST}{CAPTURE_PATH}");
         let distinct_id_file = paths::data_dir().join(DISTINCT_ID_FILE);
 
-        move || send_events(queue, &enabled, &endpoint, &distinct_id_file)
+        move || send_events(queue, &endpoint, &distinct_id_file)
     });
     if let Err(error) = spawned {
         log::debug!(target: "analytics", "thread_spawn_failed error={error}");
+        return;
     }
 
-    cx.set_global(Analytics { enabled, events });
+    cx.set_global(Analytics { events });
 }
 
 /// Records `event` with `properties`.
@@ -88,9 +101,6 @@ pub fn capture(cx: &App, event: &str, properties: &[(&str, Value)]) {
     let Some(analytics) = cx.try_global::<Analytics>() else {
         return;
     };
-    if !analytics.enabled.load(Ordering::Relaxed) {
-        return;
-    }
 
     let _ = analytics.events.send(Event {
         name: event.to_string(),
@@ -104,12 +114,7 @@ pub fn capture(cx: &App, event: &str, properties: &[(&str, Value)]) {
 
 /// Posts the queued events to `endpoint` one by one, off the main thread. A
 /// failed event is dropped: analytics must never get in the app's way.
-fn send_events(
-    queue: mpsc::Receiver<Event>,
-    enabled: &AtomicBool,
-    endpoint: &str,
-    distinct_id_file: &Path,
-) {
+fn send_events(queue: mpsc::Receiver<Event>, endpoint: &str, distinct_id_file: &Path) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
@@ -129,11 +134,6 @@ fn send_events(
     let mut distinct_id = None;
 
     for event in queue {
-        // The user may have opted out while the event was waiting.
-        if !enabled.load(Ordering::Relaxed) {
-            continue;
-        }
-
         let distinct_id = distinct_id.get_or_insert_with(|| load_distinct_id(distinct_id_file));
         let body = payload(&event, distinct_id).to_string();
 
@@ -350,18 +350,16 @@ mod tests {
     }
 
     #[test]
-    fn sends_events_while_enabled_and_drops_them_after_opting_out() {
+    fn sends_queued_events_and_creates_distinct_id() {
         let directory = tempfile::tempdir().unwrap();
         let distinct_id_file = directory.path().join(DISTINCT_ID_FILE);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}{CAPTURE_PATH}", listener.local_addr().unwrap());
 
-        let enabled = Arc::new(AtomicBool::new(true));
         let (events, queue) = mpsc::channel();
         let sender = thread::spawn({
-            let enabled = enabled.clone();
             let distinct_id_file = distinct_id_file.clone();
-            move || send_events(queue, &enabled, &endpoint, &distinct_id_file)
+            move || send_events(queue, &endpoint, &distinct_id_file)
         });
 
         events
@@ -381,33 +379,7 @@ mod tests {
             std::fs::read_to_string(&distinct_id_file).unwrap()
         );
 
-        enabled.store(false, Ordering::Relaxed);
-        events.send(event("app_opened", json!({}))).unwrap();
         drop(events);
         sender.join().unwrap();
-
-        listener.set_nonblocking(true).unwrap();
-        assert!(
-            listener.accept().is_err(),
-            "an event was sent after opting out"
-        );
-    }
-
-    #[test]
-    fn opting_out_before_the_first_event_leaves_no_identifier() {
-        let directory = tempfile::tempdir().unwrap();
-        let distinct_id_file = directory.path().join(DISTINCT_ID_FILE);
-        let (events, queue) = mpsc::channel();
-
-        events.send(event("app_opened", json!({}))).unwrap();
-        drop(events);
-        send_events(
-            queue,
-            &AtomicBool::new(false),
-            "http://127.0.0.1:9/",
-            &distinct_id_file,
-        );
-
-        assert!(!distinct_id_file.exists());
     }
 }

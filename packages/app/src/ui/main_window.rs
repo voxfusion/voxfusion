@@ -78,6 +78,7 @@ pub struct MainView {
     page: Option<Page>,
     settings_modal: Option<Entity<SettingsModal>>,
     open_settings_when_ready: bool,
+    check_for_updates_when_ready: bool,
     onboarding: Option<Entity<OnboardingWizard>>,
     update_notification: Option<Entity<UpdateNotification>>,
     scroll: ScrollHandle,
@@ -115,6 +116,7 @@ impl MainView {
             page: None,
             settings_modal: None,
             open_settings_when_ready: false,
+            check_for_updates_when_ready: false,
             onboarding: None,
             update_notification: None,
             scroll: ScrollHandle::new(),
@@ -144,7 +146,12 @@ impl MainView {
                 log::info!(target: "app", "ready");
                 this.sync_onboarding(window, cx);
                 this.show_route(this.route, window, cx);
-                this.update_notification = Some(cx.new(UpdateNotification::new));
+                let update_notification = cx.new(UpdateNotification::new);
+                if std::mem::take(&mut this.check_for_updates_when_ready) {
+                    update_notification
+                        .update(cx, |notification, cx| notification.check_for_updates(cx));
+                }
+                this.update_notification = Some(update_notification);
                 apps_cache::warm(cx);
 
                 if std::mem::take(&mut this.open_settings_when_ready) {
@@ -166,9 +173,15 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let AppEvent::Navigate(path) = event {
-            log::debug!(target: "app", "navigate_event path={path}");
-            self.show_route(Route::from_path(path), window, cx);
+        match event {
+            AppEvent::Navigate(path) => {
+                log::debug!(target: "app", "navigate_event path={path}");
+                self.show_route(Route::from_path(path), window, cx);
+            }
+            AppEvent::CheckForUpdates if self.update_notification.is_none() => {
+                self.check_for_updates_when_ready = true;
+            }
+            _ => {}
         }
     }
 

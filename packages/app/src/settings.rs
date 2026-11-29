@@ -14,9 +14,9 @@ pub const DEFAULT_HOLD_TO_SPEAK_HOTKEY: &str = "RightControl";
 #[cfg(not(target_os = "windows"))]
 pub const DEFAULT_HOLD_TO_SPEAK_HOTKEY: &str = "RightCommand";
 
-pub const ONBOARDING_STEP_COUNT: u32 = 8;
-pub const CURRENT_ONBOARDING_VERSION: u32 = 4;
-pub const MODEL_DOWNLOAD_STEP: u32 = 6;
+pub const ONBOARDING_STEP_COUNT: u32 = 7;
+pub const CURRENT_ONBOARDING_VERSION: u32 = 5;
+pub const MODEL_DOWNLOAD_STEP: u32 = 5;
 
 /// The transcription styles, in the order the interface lists them.
 pub const STYLE_LIST: [&str; 4] = ["professional", "casual", "agents", "default"];
@@ -42,7 +42,6 @@ pub struct Settings {
     pub muffle_media_while_recording: bool,
     pub recording_sounds_enabled: bool,
     pub default_style: String,
-    pub analytics_enabled: bool,
     pub save_transcription_history: bool,
     pub onboarding_complete: bool,
     pub onboarding_step: u32,
@@ -61,7 +60,6 @@ impl Default for Settings {
             muffle_media_while_recording: false,
             recording_sounds_enabled: false,
             default_style: "default".into(),
-            analytics_enabled: true,
             save_transcription_history: true,
             onboarding_complete: false,
             onboarding_step: 1,
@@ -119,7 +117,6 @@ impl Settings {
             recording_sounds_enabled: parse(get("recordingSoundsEnabled"))
                 .unwrap_or(defaults.recording_sounds_enabled),
             default_style,
-            analytics_enabled: parse(get("analyticsEnabled")).unwrap_or(defaults.analytics_enabled),
             save_transcription_history: parse(get("saveTranscriptionHistory"))
                 .unwrap_or(defaults.save_transcription_history),
             onboarding_complete,
@@ -174,7 +171,7 @@ impl Global for GlobalSettings {}
 impl SettingsStore {
     /// Loads the settings at `path`. Without a path nothing is persisted.
     pub fn init(path: Option<PathBuf>, initial: Option<Map<String, Value>>, cx: &mut App) {
-        let (stored, unreadable) = match initial {
+        let (mut stored, unreadable) = match initial {
             Some(initial) => (initial, false),
             None => read_stored(path.as_deref()),
         };
@@ -183,7 +180,7 @@ impl SettingsStore {
         if unreadable {
             // The file holds the user's privacy choices. When it cannot be
             // read, those choices are unknown, and unknown must not mean yes.
-            settings.analytics_enabled = false;
+            stored.insert("analyticsEnabled".into(), Value::Bool(false));
             settings.save_transcription_history = false;
         }
 
@@ -207,15 +204,22 @@ impl SettingsStore {
         &cx.global::<GlobalSettings>().0.read(cx).settings
     }
 
-    pub fn settings(&self) -> &Settings {
-        &self.settings
-    }
-
     pub fn save_history_save_failed(cx: &App) -> bool {
         cx.global::<GlobalSettings>()
             .0
             .read(cx)
             .save_history_save_failed
+    }
+
+    /// Whether an existing settings file recorded an analytics opt-out before
+    /// the UI toggle was removed (or after recovering an unreadable file).
+    pub fn legacy_analytics_opted_out(cx: &App) -> bool {
+        cx.global::<GlobalSettings>()
+            .0
+            .read(cx)
+            .stored
+            .get("analyticsEnabled")
+            == Some(&Value::Bool(false))
     }
 
     /// Changes the settings, saves them and notifies observers. Returns false
@@ -365,7 +369,6 @@ mod tests {
         assert_eq!(settings.language, Locale::Ru);
         assert!(settings.mute_media_while_recording);
         assert_eq!(settings.default_style, "casual");
-        assert!(!settings.analytics_enabled);
         assert!(settings.onboarding_complete);
         assert_eq!(settings.onboarding_step, 1);
     }
@@ -404,9 +407,9 @@ mod tests {
 
     #[test]
     fn onboarding_restarts_when_its_version_is_older() {
-        assert_eq!(normalize_onboarding_step(5, false, 3), 1);
-        assert_eq!(normalize_onboarding_step(5, false, 4), 5);
-        assert_eq!(normalize_onboarding_step(12, false, 4), 8);
-        assert_eq!(normalize_onboarding_step(5, true, 4), 1);
+        assert_eq!(normalize_onboarding_step(5, false, 4), 1);
+        assert_eq!(normalize_onboarding_step(5, false, 5), 5);
+        assert_eq!(normalize_onboarding_step(12, false, 5), 7);
+        assert_eq!(normalize_onboarding_step(5, true, 5), 1);
     }
 }

@@ -1,5 +1,5 @@
-//! The first-run wizard: permissions, the microphone, hotkeys, privacy, the
-//! choice and download of a model, and a try-out, one step at a time.
+//! The first-run wizard: permissions, the microphone, hotkeys, the choice
+//! and download of a model, and a try-out, one step at a time.
 
 mod accessibility_permission;
 mod completion;
@@ -9,7 +9,6 @@ mod microphone;
 mod microphone_permission;
 mod model_download;
 mod parts;
-mod privacy;
 mod step_indicator;
 mod transition;
 
@@ -28,7 +27,6 @@ use self::microphone::MicrophoneStep;
 use self::microphone_permission::MicrophonePermissionStep;
 use self::model_download::{ModelDownloadStep, ModelReady};
 use self::parts::{PermissionChanged, accent_button, button_label};
-use self::privacy::privacy_step;
 use self::step_indicator::{format_step, step_indicator};
 use self::transition::Tween;
 use crate::analytics;
@@ -49,7 +47,7 @@ const MICROPHONE_PERMISSION_STEP: u32 = 1;
 const ACCESSIBILITY_PERMISSION_STEP: u32 = 2;
 const MICROPHONE_STEP: u32 = 3;
 const HOTKEY_STEP: u32 = 4;
-const LEARNING_STEP: u32 = 7;
+const LEARNING_STEP: u32 = 6;
 
 /// The width the step content and the navigation may take.
 fn layout_width(step: u32) -> f32 {
@@ -68,7 +66,6 @@ enum StepView {
     Microphone(Entity<MicrophoneStep>),
     ModelDownload(Entity<ModelDownloadStep>),
     Hotkey(Entity<HotkeyStep>),
-    Privacy,
     Learning(Entity<LearningStep>),
     Completion,
 }
@@ -155,8 +152,7 @@ impl OnboardingWizard {
                     }));
                 StepView::Learning(step)
             }
-            ONBOARDING_STEP_COUNT => StepView::Completion,
-            _ => StepView::Privacy,
+            _ => StepView::Completion,
         };
     }
 
@@ -292,7 +288,6 @@ impl Render for OnboardingWizard {
             StepView::Microphone(step) => step.clone().into_any_element(),
             StepView::ModelDownload(step) => step.clone().into_any_element(),
             StepView::Hotkey(step) => step.clone().into_any_element(),
-            StepView::Privacy => privacy_step(cx).into_any_element(),
             StepView::Learning(step) => step.clone().into_any_element(),
             StepView::Completion => completion_step(cx).into_any_element(),
         };

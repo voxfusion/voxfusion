@@ -27,7 +27,6 @@ const FILES: &[(&str, &[u8])] = embedded![
     "icons/search.svg",
     "icons/send.svg",
     "icons/settings.svg",
-    "icons/shield-check.svg",
     "icons/shield.svg",
     "icons/spinner-ring.svg",
     "icons/trash-2.svg",
