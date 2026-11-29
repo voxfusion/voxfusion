@@ -368,7 +368,7 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn get_frontmost_app() -> Option<FrontmostApp> {
+pub fn get_frontmost_app_fast() -> Option<FrontmostApp> {
     panic::catch_unwind(|| {
         use objc2_app_kit::NSWorkspace;
 
@@ -385,19 +385,11 @@ pub fn get_frontmost_app() -> Option<FrontmostApp> {
         if bundle_id.is_empty() {
             return None;
         }
-        let pid: i32 = app.processIdentifier() as i32;
-        let (url, domain) = if super::browser::is_known_browser(&bundle_id) {
-            let url = super::browser::get_frontmost_browser_url(&bundle_id, pid);
-            let domain = url.as_deref().and_then(crate::backend::browser_domain);
-            (url, domain)
-        } else {
-            (None, None)
-        };
         Some(FrontmostApp {
             name,
             bundle_id,
-            url,
-            domain,
+            url: None,
+            domain: None,
         })
     })
     .unwrap_or(None)
@@ -1358,6 +1350,42 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
 #[cfg(target_os = "windows")]
 pub fn get_frontmost_app() -> Option<FrontmostApp> {
     panic::catch_unwind(win_apps::get_frontmost_app).unwrap_or(None)
+}
+
+#[cfg(target_os = "windows")]
+pub fn get_frontmost_app_fast() -> Option<FrontmostApp> {
+    get_frontmost_app()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn get_frontmost_app_fast() -> Option<FrontmostApp> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn get_browser_domain(bundle_id: &str) -> Option<String> {
+    if !super::browser::is_known_browser(bundle_id) {
+        return None;
+    }
+    let url = super::browser::get_frontmost_browser_url(bundle_id, 0)?;
+    crate::backend::browser_domain(&url)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn get_browser_domain(_bundle_id: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn get_frontmost_app() -> Option<FrontmostApp> {
+    let mut app = get_frontmost_app_fast()?;
+    if super::browser::is_known_browser(&app.bundle_id) {
+        let url = super::browser::get_frontmost_browser_url(&app.bundle_id, 0);
+        let domain = url.as_deref().and_then(crate::backend::browser_domain);
+        app.url = url;
+        app.domain = domain;
+    }
+    Some(app)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

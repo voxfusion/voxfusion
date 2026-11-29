@@ -337,6 +337,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Prevents new recordings or temporary transcription scratch files from
     /// being created once application shutdown begins.
     fn begin_shutdown(&self) {}
+    /// Pre-warms the active transcription model on a background thread so
+    /// recording start or model activation hides model load and Metal setup.
+    fn warm_active_model(&self) {}
     /// Saves `result` to the history along with the recording at
     /// `audio_path` it was transcribed from, which goes when it is deleted.
     /// Holds `may_save` across the storage commit so an opt-out cannot overlap
@@ -401,6 +404,16 @@ pub trait Backend: Send + Sync + 'static {
     // ---- styles ----
     fn list_installed_apps(&self) -> CommandResult<Vec<InstalledApp>>;
     fn get_frontmost_app(&self) -> CommandResult<Option<FrontmostApp>>;
+    /// Fast frontmost-app lookup that skips browser AppleScript URL queries so
+    /// microphone startup is never delayed. Defaults to [`Self::get_frontmost_app`].
+    fn get_frontmost_app_fast(&self) -> CommandResult<Option<FrontmostApp>> {
+        self.get_frontmost_app()
+    }
+    /// Resolves the active browser tab's domain for `bundle_id`, if it is a
+    /// known browser. Run in parallel with recording rather than before it.
+    fn get_browser_domain(&self, _bundle_id: &str) -> CommandResult<Option<String>> {
+        Ok(None)
+    }
     fn list_app_instructions(&self) -> CommandResult<Vec<AppInstruction>>;
     fn set_app_instruction(
         &self,

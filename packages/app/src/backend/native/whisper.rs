@@ -3,11 +3,14 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 use super::db::DbState;
-use super::{apps, audio, models, parakeet, sites};
+use super::{apps, audio, engine_worker, models, parakeet, sites};
 use crate::backend::TranscriptionResult;
 
 #[cfg(target_os = "windows")]
@@ -50,15 +53,8 @@ fn ensure_supported_windows_cpu() -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn load_whisper_context(model_path: &Path) -> Result<Arc<WhisperContext>, String> {
+fn open_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
     ensure_supported_windows_cpu()?;
-
-    if let Ok(guard) = WHISPER_CACHE.lock()
-        && let Some(cached) = guard.as_ref()
-        && cached.path == model_path
-    {
-        return Ok(cached.ctx.clone());
-    }
 
     let mut ctx_params = WhisperContextParameters::default();
     // CPU builds run significantly faster through standard SGEMM attention
@@ -68,33 +64,45 @@ fn load_whisper_context(model_path: &Path) -> Result<Arc<WhisperContext>, String
     // MinGW's narrow `std::ifstream` inside whisper.cpp uses the active ANSI
     // codepage rather than UTF-8, so non-ASCII profile paths fail to open by
     // path. Read through Rust's wide Win32 path APIs in that case.
-    let raw_ctx = if model_path.to_str().is_some_and(|s| s.is_ascii()) {
+    if model_path.to_str().is_some_and(|s| s.is_ascii()) {
         WhisperContext::new_with_params(model_path, ctx_params)
-            .map_err(|e| format!("Failed to load model: {}", e))?
+            .map_err(|e| format!("Failed to load model: {}", e))
     } else {
         let bytes = std::fs::read(model_path)
             .map_err(|e| format!("Failed to read model file: {}", e))?;
         WhisperContext::new_from_buffer_with_params(&bytes, ctx_params)
-            .map_err(|e| format!("Failed to load model from buffer: {}", e))?
-    };
-    let ctx = Arc::new(raw_ctx);
+            .map_err(|e| format!("Failed to load model from buffer: {}", e))
+    }
+}
 
+#[cfg(not(target_os = "windows"))]
+fn open_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
+    let mut ctx_params = WhisperContextParameters::default();
+    // whisper-rs disables Flash Attention by default, so enable it explicitly.
+    ctx_params.flash_attn(true);
+    WhisperContext::new_with_params(model_path, ctx_params)
+        .map_err(|e| format!("Failed to load model: {}", e))
+}
+
+#[cfg(target_os = "windows")]
+fn cached_whisper_context(model_path: &Path) -> Result<(Arc<WhisperContext>, bool), String> {
+    ensure_supported_windows_cpu()?;
+
+    if let Ok(guard) = WHISPER_CACHE.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.path == model_path
+    {
+        return Ok((cached.ctx.clone(), true));
+    }
+
+    let ctx = Arc::new(open_whisper_context(model_path)?);
     if let Ok(mut guard) = WHISPER_CACHE.lock() {
         *guard = Some(CachedWhisper {
             path: model_path.to_path_buf(),
             ctx: ctx.clone(),
         });
     }
-    Ok(ctx)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn load_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
-    let mut ctx_params = WhisperContextParameters::default();
-    // whisper-rs disables Flash Attention by default, so enable it explicitly.
-    ctx_params.flash_attn(true);
-    WhisperContext::new_with_params(model_path, ctx_params)
-        .map_err(|e| format!("Failed to load model: {}", e))
+    Ok((ctx, false))
 }
 
 fn cap_prompt_chars(s: &str, max_chars: usize) -> String {
@@ -104,14 +112,125 @@ fn cap_prompt_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+/// Keep beam size 8 for Whisper accuracy (homophones, accents, dictionary words).
 #[cfg(not(target_os = "windows"))]
 const WHISPER_BEAM_SIZE: i32 = 8;
+
+/// Conservative silence gate (~-54 dBFS peak AND ~-68 dBFS RMS): strictly below
+/// quiet human speech, but catches accidental silent taps where Whisper would
+/// otherwise hallucinate text from the style/dictionary prompt.
+const SILENCE_PEAK_THRESHOLD: f32 = 0.002;
+const SILENCE_RMS_THRESHOLD: f32 = 0.0004;
 
 /// Whether the active model is on disk and ready to transcribe.
 pub fn check_model_status(active: &models::ActiveModel) -> Result<bool, String> {
     let active_id = models::active_model_id(active);
     let model = models::find_model(&active_id).ok_or_else(|| "Unknown active model".to_string())?;
     Ok(models::is_downloaded(model))
+}
+
+/// Returns an optimal CPU thread count for `ggml` workloads.
+///
+/// On Apple Silicon, using every core including Efficiency cores causes `ggml`
+/// per-op barrier stalls; summing non-Efficiency performance tiers (which
+/// handles both 2-tier M1–M4 and 3-tier M6 chips) and clamping to 4..=8 gives
+/// consistently faster inference.
+pub fn optimal_thread_count() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(p_cores) = macos_performance_cores() {
+            return p_cores.clamp(4, 8);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|count| (count.get().saturating_sub(1).max(1) as i32).min(8))
+        .unwrap_or(4)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_performance_cores() -> Option<i32> {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    let read_i32 = |key: &str| -> Option<i32> {
+        let c_key = CString::new(key).ok()?;
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        let rc = unsafe {
+            sysctlbyname(
+                c_key.as_ptr(),
+                (&mut val as *mut i32).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        (rc == 0 && val > 0).then_some(val)
+    };
+
+    let read_str = |key: &str| -> Option<String> {
+        let c_key = CString::new(key).ok()?;
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let rc = unsafe {
+            sysctlbyname(
+                c_key.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        buf[buf.len() - 1] = 0;
+        CStr::from_bytes_until_nul(&buf)
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    let mut total = 0i32;
+    for level in 0..4 {
+        let Some(cpus) = read_i32(&format!("hw.perflevel{level}.physicalcpu")) else {
+            break;
+        };
+        let is_efficiency = read_str(&format!("hw.perflevel{level}.name"))
+            .is_some_and(|name| name.eq_ignore_ascii_case("Efficiency"));
+        if !is_efficiency {
+            total += cpus;
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// True when `samples` contains no audible speech (empty or below digital/room
+/// silence thresholds).
+fn is_silence(samples: &[f32]) -> bool {
+    if samples.is_empty() {
+        return true;
+    }
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += (s as f64) * (s as f64);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    peak < SILENCE_PEAK_THRESHOLD && rms < SILENCE_RMS_THRESHOLD
 }
 
 fn read_wav_as_f32(path: &Path) -> Result<Vec<f32>, String> {
@@ -240,30 +359,79 @@ pub fn transcribe_audio(
     };
     let (model, model_path, _model_use) = models::begin_transcription(active)?;
 
-    let start = std::time::Instant::now();
+    let start = Instant::now();
 
+    let read_start = Instant::now();
     let audio_data = read_wav_as_f32(audio_path)?;
+    let read_ms = read_start.elapsed().as_millis() as u64;
     let audio_duration_ms = if !audio_data.is_empty() {
         Some((audio_data.len() as f64 / 16.0) as i64)
     } else {
         None
     };
 
-    let (style_key, dictionary) = {
+    if is_silence(&audio_data) {
+        log::info!(
+            target: "engine",
+            "transcription_skipped_silence model={} engine={} audio_duration_ms={:?} read_ms={read_ms}",
+            model.id,
+            model.engine.as_str(),
+            audio_duration_ms
+        );
+        return Ok(TranscriptionResult {
+            word_count: 0,
+            text: String::new(),
+            processing_time_ms: start.elapsed().as_millis() as i64,
+            audio_duration_ms,
+        });
+    }
+
+    let (style_key, default_dict, app_dict, site_dict) = {
         let conn = db_state.conn.lock().map_err(|e| e.to_string())?;
         let style_key = apps::resolve_style_key(&conn, bundle_id, domain, Some(fallback_style));
-        (style_key, resolve_dictionary(&conn, bundle_id, domain))
+        let (default_dict, app_dict, site_dict) = resolve_dictionary_parts(&conn, bundle_id, domain);
+        (style_key, default_dict, app_dict, site_dict)
     };
 
-    let text = match model.engine {
+    let (text, warm, load_ms, infer_ms) = match model.engine {
         models::Engine::Parakeet => {
-            parakeet::transcribe(&model_path, audio_path, &audio_data, dictionary.as_deref())
+            let dictionary = merge_dictionaries(
+                default_dict.as_deref(),
+                app_dict.as_deref(),
+                site_dict.as_deref(),
+            );
+            let out = parakeet::transcribe(&model_path, audio_path, &audio_data, dictionary.as_deref())?;
+            (out.text, out.warm, out.load_ms, out.infer_ms)
+        }
+        models::Engine::Qwen3 => {
+            // Prioritize matching site and app entries ahead of global entries
+            // so the Qwen3 prompt budget never drops context-specific words.
+            let dictionary = merge_dictionaries(
+                site_dict.as_deref(),
+                app_dict.as_deref(),
+                default_dict.as_deref(),
+            );
+            let out = parakeet::transcribe_qwen3(&model_path, audio_path, &audio_data, dictionary.as_deref())?;
+            (out.text, out.warm, out.load_ms, out.infer_ms)
         }
         models::Engine::Whisper => {
-            transcribe_whisper(&model_path, &audio_data, &style_key, dictionary.as_deref())
+            let dictionary = merge_dictionaries(
+                default_dict.as_deref(),
+                app_dict.as_deref(),
+                site_dict.as_deref(),
+            );
+            transcribe_whisper(&model_path, &audio_data, &style_key, dictionary.as_deref())?
         }
-    }?;
+    };
     let processing_time_ms = start.elapsed().as_millis() as i64;
+
+    log::info!(
+        target: "engine",
+        "transcription_stage_timings model={} engine={} warm={warm} read_ms={read_ms} load_ms={load_ms} infer_ms={infer_ms} total_ms={processing_time_ms} audio_duration_ms={:?}",
+        model.id,
+        model.engine.as_str(),
+        audio_duration_ms
+    );
 
     // One transcription lifecycle for both engines. When history saving is
     // off, `_discard` deletes this temporary recording on exit without pruning
@@ -278,11 +446,11 @@ pub fn transcribe_audio(
     })
 }
 
-fn resolve_dictionary(
+fn resolve_dictionary_parts(
     conn: &rusqlite::Connection,
     bundle_id: Option<&str>,
     domain: Option<&str>,
-) -> Option<String> {
+) -> (Option<String>, Option<String>, Option<String>) {
     let default_dict = fetch_dictionary_words(conn);
     let app_dict = bundle_id
         .filter(|s| !s.is_empty())
@@ -290,6 +458,16 @@ fn resolve_dictionary(
     let site_dict = domain
         .filter(|s| !s.is_empty())
         .and_then(|site| sites::fetch_site_dictionary_words(conn, site));
+    (default_dict, app_dict, site_dict)
+}
+
+#[cfg(test)]
+fn resolve_dictionary(
+    conn: &rusqlite::Connection,
+    bundle_id: Option<&str>,
+    domain: Option<&str>,
+) -> Option<String> {
+    let (default_dict, app_dict, site_dict) = resolve_dictionary_parts(conn, bundle_id, domain);
     merge_dictionaries(
         default_dict.as_deref(),
         app_dict.as_deref(),
@@ -297,48 +475,77 @@ fn resolve_dictionary(
     )
 }
 
-fn transcribe_whisper(
+pub(super) fn load_whisper_context(
     model_path: &Path,
+) -> Result<(WhisperContext, WhisperState), String> {
+    let ctx = open_whisper_context(model_path)?;
+    let state = ctx
+        .create_state()
+        .map_err(|e| format!("Failed to create state: {}", e))?;
+    Ok((ctx, state))
+}
+
+/// Runs a short silent pass to compile and cache Metal shader pipelines before
+/// the user's first real dictation.
+pub(super) fn run_whisper_warmup(
+    state: &mut WhisperState,
+    silence: &[f32],
+    thread_count: i32,
+) -> Result<(), String> {
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_n_threads(thread_count);
+    params.set_no_context(true);
+    params.set_no_timestamps(true);
+    params.set_print_progress(false);
+    params.set_print_special(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_suppress_nst(true);
+    params.set_temperature(0.0);
+    params.set_temperature_inc(0.0);
+    params.set_translate(false);
+    params.set_language(Some(apps::DEFAULT_LOCALE));
+    state
+        .full(params, silence)
+        .map_err(|e| format!("Whisper warmup failed: {e}"))?;
+    Ok(())
+}
+
+/// Runs Whisper transcription on an already-loaded `WhisperState` with full
+/// beam-8 accuracy on macOS/Linux (and greedy on Windows CPU) plus localized
+/// style and dictionary prompts.
+pub(super) fn run_whisper_with_state(
+    state: &mut WhisperState,
     audio_data: &[f32],
     style_key: &str,
     dictionary: Option<&str>,
+    thread_count: i32,
 ) -> Result<String, String> {
-    let ctx = load_whisper_context(model_path)?;
-
-    let thread_count = std::thread::available_parallelism()
-        .map(|count| count.get().saturating_sub(1).max(1) as i32)
-        .unwrap_or(4);
-
-    let mut state = ctx
-        .create_state()
-        .map_err(|e| format!("Failed to create state: {}", e))?;
-
-    // Step 1 & 2: detect language so we can pick a same-language style prompt.
-    // On Windows CPU builds, skip the extra encoder pass when using the default
-    // style (which has no style prompt in any language) and let `state.full`
-    // auto-detect the language in a single pass.
-    let (detected_lang, style_text) =
-        if cfg!(target_os = "windows") && style_key == apps::DEFAULT_STYLE_KEY {
-            (None, "")
-        } else {
-            state
-                .pcm_to_mel(audio_data, thread_count as usize)
-                .map_err(|e| format!("Failed to compute mel: {:?}", e))?;
-            let lang = match state.lang_detect(0, thread_count as usize) {
-                Ok((lang_id, _probs)) => whisper_rs::get_lang_str(lang_id)
-                    .unwrap_or(apps::DEFAULT_LOCALE)
-                    .to_string(),
-                Err(e) => {
-                    eprintln!("[whisper] lang_detect failed: {:?}", e);
-                    apps::DEFAULT_LOCALE.to_string()
-                }
-            };
-            let style = apps::style_prompt_text(style_key, &lang);
-            (Some(lang), style)
+    // Only run an explicit pre-pass language detect when a non-default style
+    // needs the detected language to pick its localized style prompt. For the
+    // default (neutral) style, `style_prompt_text` is always empty, so let
+    // `state.full` handle auto-detection without an extra Rust-side mel pass.
+    let (detected_lang, style_text) = if style_key != apps::DEFAULT_STYLE_KEY {
+        state
+            .pcm_to_mel(audio_data, thread_count as usize)
+            .map_err(|e| format!("Failed to compute mel: {:?}", e))?;
+        let lang = match state.lang_detect(0, thread_count as usize) {
+            Ok((lang_id, _probs)) => whisper_rs::get_lang_str(lang_id)
+                .unwrap_or(apps::DEFAULT_LOCALE)
+                .to_string(),
+            Err(e) => {
+                eprintln!("[whisper] lang_detect failed: {:?}", e);
+                apps::DEFAULT_LOCALE.to_string()
+            }
         };
+        let style_text = apps::style_prompt_text(style_key, &lang);
+        (Some(lang), style_text)
+    } else {
+        (None, "")
+    };
+
     let composed_prompt = compose_prompt(style_text, dictionary);
 
-    // Step 3: run full transcription with the resolved prompt.
     #[cfg(not(target_os = "windows"))]
     let strategy = SamplingStrategy::BeamSearch {
         beam_size: WHISPER_BEAM_SIZE,
@@ -363,19 +570,7 @@ fn transcribe_whisper(
 
     let capped_prompt = composed_prompt.as_deref().map(|p| cap_prompt_chars(p, 700));
     if let Some(ref p) = capped_prompt {
-        let preview: String = p.chars().take(80).collect();
-        eprintln!(
-            "[whisper] initial_prompt: {} chars lang={} (head: {:?})",
-            p.chars().count(),
-            detected_lang.as_deref().unwrap_or("auto"),
-            preview
-        );
         params.set_initial_prompt(p);
-    } else {
-        eprintln!(
-            "[whisper] no initial_prompt lang={}",
-            detected_lang.as_deref().unwrap_or("auto")
-        );
     }
 
     state
@@ -383,7 +578,6 @@ fn transcribe_whisper(
         .map_err(|e| format!("Transcription failed: {}", e))?;
 
     let num_segments = state.full_n_segments();
-
     let mut text = String::new();
     for i in 0..num_segments {
         if let Some(segment) = state.get_segment(i) {
@@ -395,6 +589,56 @@ fn transcribe_whisper(
     }
 
     Ok(text.trim().to_string())
+}
+
+fn transcribe_whisper(
+    model_path: &Path,
+    audio_data: &[f32],
+    style_key: &str,
+    dictionary: Option<&str>,
+) -> Result<(String, bool, u64, u64), String> {
+    let thread_count = optimal_thread_count();
+
+    match engine_worker::transcribe_whisper(
+        model_path,
+        audio_data,
+        style_key,
+        dictionary,
+        thread_count,
+    )? {
+        Some(res) => return Ok((res.text, res.warm, res.load_ms, res.infer_ms)),
+        None => {}
+    }
+
+    // In-process path: Windows uses `WHISPER_CACHE`; non-Windows uses this
+    // fallback only when the worker is unavailable (test harnesses).
+    #[cfg(target_os = "windows")]
+    {
+        let t_load = Instant::now();
+        let (ctx, warm) = cached_whisper_context(model_path)?;
+        let mut state = ctx
+            .create_state()
+            .map_err(|e| format!("Failed to create state: {}", e))?;
+        let load_ms = t_load.elapsed().as_millis() as u64;
+        let t_infer = Instant::now();
+        let text =
+            run_whisper_with_state(&mut state, audio_data, style_key, dictionary, thread_count)?;
+        let infer_ms = t_infer.elapsed().as_millis() as u64;
+        Ok((text, warm, load_ms, infer_ms))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let t_load = Instant::now();
+        let (_ctx, mut state) = load_whisper_context(model_path)?;
+        let load_ms = t_load.elapsed().as_millis() as u64;
+        let t_infer = Instant::now();
+        let text =
+            run_whisper_with_state(&mut state, audio_data, style_key, dictionary, thread_count)?;
+        let infer_ms = t_infer.elapsed().as_millis() as u64;
+        crate::memory::release_free_pages();
+        Ok((text, false, load_ms, infer_ms))
+    }
 }
 
 fn merge_dictionaries(
@@ -444,7 +688,8 @@ mod tests {
              INSERT INTO app_dictionary_words VALUES ('other.app', 'UnrelatedApp', '2026-01-01');
              INSERT INTO site_dictionary_words VALUES ('project.test', 'CrispASR', '2026-01-01');
              INSERT INTO site_dictionary_words VALUES ('other.test', 'UnrelatedSite', '2026-01-01');",
-        ).unwrap();
+        )
+        .unwrap();
         conn
     }
 

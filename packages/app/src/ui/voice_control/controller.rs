@@ -126,6 +126,8 @@ pub struct VoiceController {
     wave_offset: usize,
     /// Where the running recording will be typed.
     target: Target,
+    /// In-flight browser tab domain lookup started in parallel with recording.
+    pending_domain: Option<Task<backend::CommandResult<Option<String>>>>,
     /// Whether saving transcription history has stayed enabled since the
     /// running recording started. Once turned off, stays false until the next
     /// recording starts.
@@ -193,6 +195,7 @@ impl VoiceController {
             audio_level: 0.,
             wave_offset: 0,
             target: Target::default(),
+            pending_domain: None,
             recording_save_history: true,
             active_transcriptions: Vec::new(),
             lifecycle: Arc::new(Mutex::new(())),
@@ -598,9 +601,15 @@ impl VoiceController {
         });
 
         self.target = Target::default();
+        self.pending_domain = None;
         let lifecycle = self.lifecycle.clone();
         let pending = self.pending.clone();
-        let frontmost = backend::call(cx, |backend| backend.get_frontmost_app());
+        // Pre-warm the active model in parallel so model load & Metal shader
+        // init overlap with the user speaking.
+        backend::call(cx, |backend| backend.warm_active_model()).detach();
+        // Fast NSWorkspace lookup (<0.1 ms, no AppleScript) so we open the mic
+        // immediately without clipping the user's first word.
+        let frontmost = backend::call(cx, |backend| backend.get_frontmost_app_fast());
 
         cx.spawn(async move |this, cx| {
             let frontmost = frontmost.await;
@@ -614,6 +623,7 @@ impl VoiceController {
                     this.dictation.starting = false;
                     this.active_start = None;
                     this.target = Target::default();
+                    this.pending_domain = None;
                     if this.dictation.recording.is_none() && this.dictation.error.is_none() {
                         this.set_escape(false, cx);
                     }
@@ -627,6 +637,15 @@ impl VoiceController {
                 });
                 if let Ok(frontmost) = frontmost {
                     this.target = Target::of(frontmost);
+                }
+                if this.target.domain.is_none()
+                    && let Some(bundle_id) = this.target.bundle_id.clone()
+                {
+                    // Resolve the active browser tab domain in parallel with
+                    // microphone capture rather than before it.
+                    this.pending_domain = Some(backend::call(cx, move |backend| {
+                        backend.get_browser_domain(&bundle_id)
+                    }));
                 }
                 this.window = WindowRequest {
                     visible: true,
@@ -681,6 +700,7 @@ impl VoiceController {
                     this.active_start = None;
                     if active.phase == StartPhase::CancellingMic {
                         this.target = Target::default();
+                        this.pending_domain = None;
                         if this.dictation.recording.is_none() && this.dictation.error.is_none() {
                             this.set_escape(false, cx);
                         }
@@ -720,6 +740,7 @@ impl VoiceController {
                     // recording cannot collide with it.
                     this.dictation.stopping = true;
                     this.target = Target::default();
+                    this.pending_domain = None;
                     if this.dictation.recording.is_none() && this.dictation.error.is_none() {
                         this.set_escape(false, cx);
                     }
@@ -833,6 +854,7 @@ impl VoiceController {
                 self.active_start = None;
                 self.dictation.starting = false;
                 self.target = Target::default();
+                self.pending_domain = None;
             }
             StartPhase::OpeningMic => {
                 // Once `backend.start_recording` is in flight, keep `starting`
@@ -843,6 +865,7 @@ impl VoiceController {
                     ..active
                 });
                 self.target = Target::default();
+                self.pending_domain = None;
             }
             StartPhase::CancellingMic => return,
         }
@@ -884,6 +907,7 @@ impl VoiceController {
             return;
         };
 
+        let stopped_at = Instant::now();
         log::info!(target: "voice", "stop_recording_started mode={}", mode.name());
         self.cancel_pending_media_quiet();
         self.dictation.stopping = true;
@@ -892,17 +916,16 @@ impl VoiceController {
         self.set_escape(false, cx);
         self.window.width = WINDOW_WIDTH_COMPACT;
 
-        // Media is restored before the recorder is touched, so that a failed
-        // stop cannot leave the output muted or muffled.
-        let restore = self.restore_media(cx);
+        // Kick off media restore in parallel with stopping the microphone so it
+        // never adds to post-speech latency; we still await the final safety
+        // restore before clearing `stopping`.
+        self.restore_media(cx).detach();
         let media_lock = self.media_lock.clone();
         let media_epoch = self.media_epoch.clone();
         let lifecycle = self.lifecycle.clone();
         let pending = self.pending.clone();
 
         cx.spawn(async move |this, cx| {
-            restore.await;
-
             let stop = cx.update(|cx| {
                 let lifecycle = lifecycle.clone();
                 let pending = pending.clone();
@@ -922,19 +945,33 @@ impl VoiceController {
             });
             match stop.await {
                 Ok(audio_path) => {
-                    let Ok((target, retention)) = this.update(cx, |this, cx| {
+                    let stop_ms = stopped_at.elapsed().as_millis() as u64;
+                    let Ok((target, pending_domain, retention)) = this.update(cx, |this, cx| {
                         this.dictation.loading = true;
                         cx.notify();
                         let save_history = this.recording_save_history
                             && SettingsStore::get(cx).save_transcription_history;
                         let retention = this.register_transcription(save_history);
-                        (std::mem::take(&mut this.target), retention)
+                        (
+                            std::mem::take(&mut this.target),
+                            this.pending_domain.take(),
+                            retention,
+                        )
                     }) else {
                         Self::discard_pending(cx, audio_path, &lifecycle, &pending).await;
                         return Ok(());
                     };
                     Self::transcribe_and_type(
-                        &this, cx, audio_path, target, retention, &lifecycle, &pending,
+                        &this,
+                        cx,
+                        audio_path,
+                        target,
+                        pending_domain,
+                        retention,
+                        stopped_at,
+                        stop_ms,
+                        &lifecycle,
+                        &pending,
                     )
                     .await?;
                 }
@@ -980,6 +1017,7 @@ impl VoiceController {
         self.active_recording_id = None;
         self.set_recording(None, cx);
         self.target = Target::default();
+        self.pending_domain = None;
         self.set_escape(false, cx);
         self.window.width = WINDOW_WIDTH_COMPACT;
 
@@ -1064,6 +1102,7 @@ impl VoiceController {
         self.active_recording_id = None;
         self.set_recording(None, cx);
         self.target = Target::default();
+        self.pending_domain = None;
         self.dictation.starting = false;
         self.active_start = None;
         self.dictation.stopping = false;
@@ -1118,17 +1157,29 @@ impl VoiceController {
         discard.await;
     }
 
-    /// Transcribes the recording at `audio_path`, saves the result to the
-    /// history while `retention` remains allowed, and types it.
+    /// Transcribes the recording at `audio_path`, types the text into the
+    /// target app immediately, and then persists history while `retention`
+    /// remains allowed.
+    #[allow(clippy::too_many_arguments)]
     async fn transcribe_and_type(
         this: &WeakEntity<Self>,
         cx: &mut AsyncApp,
         audio_path: PathBuf,
-        target: Target,
+        mut target: Target,
+        pending_domain: Option<Task<backend::CommandResult<Option<String>>>>,
         retention: HistoryRetention,
+        stopped_at: Instant,
+        stop_ms: u64,
         lifecycle: &Arc<Mutex<()>>,
         pending: &Arc<Mutex<PendingRecordings>>,
     ) -> Result<()> {
+        if target.domain.is_none()
+            && let Some(domain_task) = pending_domain
+            && let Ok(Some(domain)) = domain_task.await
+        {
+            target.domain = Some(domain);
+        }
+
         let retain_recording = retention.allowed();
         let style = cx.update(|cx| SettingsStore::get(cx).default_style.clone());
         let transcription = cx.update(|cx| {
@@ -1188,6 +1239,60 @@ impl VoiceController {
             }
         };
 
+        // Silent or empty clip: discard cleanly without saving an empty row or
+        // pasting nothing.
+        if result.text.trim().is_empty() {
+            if retain_recording {
+                Self::discard_pending(cx, audio_path, lifecycle, pending).await;
+            }
+            log::info!(
+                target: "voice",
+                "transcription_empty processing_time_ms={} audio_duration_ms={:?}",
+                result.processing_time_ms,
+                result.audio_duration_ms
+            );
+            return Ok(());
+        }
+
+        // Insert text BEFORE saving to SQLite and pruning recordings so the
+        // user sees their text immediately.
+        let character_count = result.text.encode_utf16().count();
+        let insert_started = Instant::now();
+        let typed = cx.update(|cx| {
+            let text = result.text.clone();
+            backend::call(cx, move |backend| backend.type_text(&text))
+        });
+
+        let typed_result = typed.await;
+        let insert_ms = insert_started.elapsed().as_millis() as u64;
+        let post_speech_ms = stopped_at.elapsed().as_millis() as u64;
+
+        match typed_result {
+            Ok(()) => {
+                if cx.update(|cx| SettingsStore::get(cx).recording_sounds_enabled) {
+                    sounds::play(Cue::Bloom);
+                }
+                log::info!(
+                    target: "voice",
+                    "text_typed character_count={character_count} stop_ms={stop_ms} processing_time_ms={} insert_ms={insert_ms} post_speech_ms={post_speech_ms}",
+                    result.processing_time_ms
+                );
+            }
+            Err(error) => {
+                log::error!(target: "voice", "type_text_failed error={error}");
+
+                let accessible =
+                    cx.update(|cx| backend::call(cx, |backend| backend.check_accessibility()));
+                if !accessible.await {
+                    // The permission was revoked after onboarding. The main
+                    // window opens the settings for it.
+                    cx.update(|cx| events::emit(cx, AppEvent::AccessibilityPermissionNeeded));
+                }
+
+                Self::show_error(this, cx, TYPING_FAILED, RECORDING_ERROR_HIDE, None).await?;
+            }
+        }
+
         let save_history = retention.allowed()
             && cx.update(|cx| SettingsStore::get(cx).save_transcription_history);
         if save_history {
@@ -1237,41 +1342,16 @@ impl VoiceController {
         } else if retain_recording {
             Self::discard_pending(cx, audio_path, lifecycle, pending).await;
         }
+
         log::info!(
             target: "voice",
-            "transcription_completed word_count={} processing_time_ms={} audio_duration_ms={:?} has_app_context={} has_site_context={} style={style}",
+            "transcription_completed word_count={} processing_time_ms={} insert_ms={insert_ms} post_speech_ms={post_speech_ms} audio_duration_ms={:?} has_app_context={} has_site_context={} style={style}",
             result.word_count,
             result.processing_time_ms,
             result.audio_duration_ms,
             target.bundle_id.is_some(),
             target.domain.is_some(),
         );
-
-        let character_count = result.text.encode_utf16().count();
-        let typed =
-            cx.update(|cx| backend::call(cx, move |backend| backend.type_text(&result.text)));
-
-        match typed.await {
-            Ok(()) => {
-                if cx.update(|cx| SettingsStore::get(cx).recording_sounds_enabled) {
-                    sounds::play(Cue::Bloom);
-                }
-                log::info!(target: "voice", "text_typed character_count={character_count}");
-            }
-            Err(error) => {
-                log::error!(target: "voice", "type_text_failed error={error}");
-
-                let accessible =
-                    cx.update(|cx| backend::call(cx, |backend| backend.check_accessibility()));
-                if !accessible.await {
-                    // The permission was revoked after onboarding. The main
-                    // window opens the settings for it.
-                    cx.update(|cx| events::emit(cx, AppEvent::AccessibilityPermissionNeeded));
-                }
-
-                Self::show_error(this, cx, TYPING_FAILED, RECORDING_ERROR_HIDE, None).await?;
-            }
-        }
 
         cx.spawn(async move |cx| {
             cx.background_executor()
@@ -1315,13 +1395,17 @@ impl VoiceController {
         let retention = self.register_transcription(true);
         let lifecycle = self.lifecycle.clone();
         let pending = self.pending.clone();
+        let retry_started = Instant::now();
         cx.spawn(async move |this, cx| {
             Self::transcribe_and_type(
                 &this,
                 cx,
                 retry.audio_path,
                 retry.target,
+                None,
                 retention,
+                retry_started,
+                0,
                 &lifecycle,
                 &pending,
             )

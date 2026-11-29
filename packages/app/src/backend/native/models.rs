@@ -17,6 +17,7 @@ use crate::backend::{
 pub enum Engine {
     Whisper,
     Parakeet,
+    Qwen3,
 }
 
 impl Engine {
@@ -24,15 +25,16 @@ impl Engine {
         match self {
             Engine::Whisper => "whisper",
             Engine::Parakeet => "parakeet",
+            Engine::Qwen3 => "qwen3",
         }
     }
 
     /// Whether this build can run the engine: Whisper is compiled in, while
-    /// Parakeet's engine is a binary that release builds bundle.
+    /// Parakeet and Qwen3-ASR run through the bundled `crispasr` engine.
     pub fn is_available(self) -> bool {
         match self {
             Engine::Whisper => true,
-            Engine::Parakeet => super::parakeet::engine_available(),
+            Engine::Parakeet | Engine::Qwen3 => super::parakeet::engine_available(),
         }
     }
 }
@@ -80,6 +82,45 @@ const MODELS: &[ModelSpec] = &[
         recommended: true,
     },
     ModelSpec {
+        id: "whisper-large-v3-turbo-q8_0",
+        name: "Whisper Large v3 Turbo (Compact)",
+        engine: Engine::Whisper,
+        filename: "ggml-large-v3-turbo-q8_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q8_0.bin",
+        expected_size: Some(874_188_075),
+        sha256: Some("317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"),
+        size_label: "~874 MB",
+        languages: "99 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "whisper-small-q8_0",
+        name: "Whisper Small",
+        engine: Engine::Whisper,
+        filename: "ggml-small-q8_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q8_0.bin",
+        expected_size: Some(264_464_607),
+        sha256: Some("49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f"),
+        size_label: "~264 MB",
+        languages: "99 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "whisper-base",
+        name: "Whisper Base",
+        engine: Engine::Whisper,
+        filename: "ggml-base.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+        expected_size: Some(147_951_465),
+        sha256: Some("60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
+        size_label: "~148 MB",
+        languages: "99 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
         id: "parakeet-tdt-0.6b-v3",
         name: "Parakeet TDT 0.6B v3",
         engine: Engine::Parakeet,
@@ -92,6 +133,47 @@ const MODELS: &[ModelSpec] = &[
         sha256: Some("e8bc983c89342a1f36a5bfa1a7a2dc6fab8f9ebdc2e305738f36e3ff60cbc313"),
         size_label: "~745 MB",
         languages: "25 European languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "parakeet-tdt-0.6b-v3-q5_0",
+        name: "Parakeet TDT 0.6B v3 (Compact)",
+        engine: Engine::Parakeet,
+        filename: "parakeet-tdt-0.6b-v3-q5_0.gguf",
+        url: "https://huggingface.co/cstr/parakeet-tdt-0.6b-v3-GGUF/resolve/815cc1bcb5cfb92f9cd0bbd22c7bc2f6e2d4ec13/parakeet-tdt-0.6b-v3-q5_0.gguf",
+        expected_size: Some(541_034_656),
+        sha256: Some("c0986aa678b2af5269ce2c852cf3ed9bb69e016e932fc8b0451a71a5995610a8"),
+        size_label: "~541 MB",
+        languages: "25 European languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "qwen3-asr-1.7b",
+        name: "Qwen3-ASR 1.7B",
+        engine: Engine::Qwen3,
+        filename: "qwen3-asr-1.7b-q4_k.gguf",
+        // Alibaba's Qwen3-ASR-1.7B quantized to Q4_K with the audio encoder kept
+        // at Q8_0 (2026-07 rebake), run through the bundled crispasr engine.
+        url: "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/674df5d44b50a63e7102a18895ed20e3f91de301/qwen3-asr-1.7b-q4_k.gguf",
+        expected_size: Some(1_490_915_200),
+        sha256: Some("ec197cef7ccc589fdcae1becc3f4a3de119d0a41e790b898b519b1a048dad8d4"),
+        size_label: "~1.49 GB",
+        languages: "30 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "qwen3-asr-0.6b",
+        name: "Qwen3-ASR 0.6B",
+        engine: Engine::Qwen3,
+        filename: "qwen3-asr-0.6b-q4_k.gguf",
+        url: "https://huggingface.co/cstr/qwen3-asr-0.6b-GGUF/resolve/58bd3202f835f46b24b17142cb503b0860c737a5/qwen3-asr-0.6b-q4_k.gguf",
+        expected_size: Some(631_026_336),
+        sha256: Some("f63771c02dfa486d9399d41ab6ab8cd2d8ca24e077cd32130ea1f67f4fd8dade"),
+        size_label: "~631 MB",
+        languages: "30 languages",
         experimental: false,
         recommended: false,
     },
@@ -202,10 +284,12 @@ pub fn is_downloaded(model: &ModelSpec) -> bool {
 // 1. `ActiveModel.0`
 // 2. `TRANSCRIBING_MODELS`
 // 3. `ACTIVE_DOWNLOADS`
+// 4. `engine_worker::POOL`
 
 /// The transcription model currently in use. Mirrored to `<models>/active-model.txt`
 /// so the choice survives restarts and is readable from the transcription path.
-pub struct ActiveModel(pub Mutex<String>);
+#[derive(Clone)]
+pub struct ActiveModel(pub Arc<Mutex<String>>);
 
 /// Refcount of in-flight transcriptions per model id. Prevents removing a
 /// model file that a transcription started before the user switched models.
@@ -276,7 +360,7 @@ fn load_active_model_id() -> String {
 
 /// Builds the [`ActiveModel`] state during app setup.
 pub fn init_active_model() -> ActiveModel {
-    ActiveModel(Mutex::new(load_active_model_id()))
+    ActiveModel(Arc::new(Mutex::new(load_active_model_id())))
 }
 
 /// The active model id, defensively falling back to the default if the lock is
@@ -689,11 +773,11 @@ pub fn set_active_model(active: &ActiveModel, model_id: &str) -> Result<(), Stri
             model.name
         ));
     }
-    // A Parakeet model is only usable when the crispasr engine is present
-    // (bundled in release builds); fail here rather than on every transcription.
+    // Parakeet and Qwen3 models require the crispasr engine (bundled in release
+    // builds); fail here rather than on every transcription.
     if !model.engine.is_available() {
         return Err(format!(
-            "{} cannot be activated: the crispasr engine that runs Parakeet models is missing from this build. Reinstall VoxFusion, or run packages/app/scripts/build-parakeet-engine.sh in development.",
+            "{} cannot be activated: the crispasr engine required to run it is missing from this build. Reinstall VoxFusion, or run packages/app/scripts/build-parakeet-engine.sh in development.",
             model.name
         ));
     }
@@ -707,6 +791,12 @@ pub fn set_active_model(active: &ActiveModel, model_id: &str) -> Result<(), Stri
     fs::write(&file, model.id).map_err(|e| format!("Failed to persist model selection: {}", e))?;
     *guard = model.id.to_string();
     super::whisper::clear_cache();
+    drop(guard);
+
+    // Pre-warm the newly selected model in the background so the first
+    // dictation after switching (or finishing onboarding) hits a warm GPU.
+    super::engine_worker::evict("active_model_changed");
+    super::engine_worker::warm_model_async(active.clone(), model.id.to_string());
     Ok(())
 }
 
@@ -741,6 +831,13 @@ pub fn remove_model(active: &ActiveModel, model_id: &str) -> Result<u64, String>
                 "Cannot remove {} while it is downloading.",
                 model.name
             ));
+        }
+
+        // Release any mapped file descriptor in the warm worker for this model
+        // before unlinking so disk space is actually reclaimed without evicting
+        // an unrelated active model.
+        if let Ok(destination) = model_path(model) {
+            super::engine_worker::evict_model(&destination, "model_removed");
         }
 
         let mut freed: u64 = 0;
