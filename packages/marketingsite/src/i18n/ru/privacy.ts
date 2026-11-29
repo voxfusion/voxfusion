@@ -2,7 +2,7 @@ export const privacy = {
 	"privacy.title": "Privacy Policy",
 	"privacy.meta.description":
 		"Read the VoxFusion Privacy Policy. Transcription runs on your Mac, and we never collect, transmit, or store your audio or transcribed text on any server.",
-	"privacy.lastUpdated": "Last updated: November 5, 2026",
+	"privacy.lastUpdated": "Last updated: November 29, 2026",
 	"privacy.intro":
 		"VoxFusion is a local-first application, and voice transcription runs on your Mac. We do not collect, transmit, or store your audio recordings or transcribed text on any server. This Privacy Policy explains the limited data we process. This Policy follows Federal Law No. 152-FZ dated July 27, 2006 “On Personal Data” and other applicable laws of the Russian Federation.",
 	"privacy.section1.title": "1. General provisions",
@@ -26,7 +26,7 @@ export const privacy = {
 	"privacy.section3.p2":
 		"3.2. To count unique installations, the app stores a random pseudonymous identifier (a “distinct_id”) in local storage on your device. The app does not derive this identifier from your name, email, or other identity data, and we never link it to you.",
 	"privacy.section3.p3":
-		"3.3. The app asks whether you want to enable app analytics during onboarding. You can disable analytics at any time in Settings under Privacy.",
+		"3.3. VoxFusion respects Do Not Track. Set the DO_NOT_TRACK=1 environment variable to disable app analytics and automatic background update checks; the website respects your browser’s Do Not Track setting.",
 	"privacy.section3.p4":
 		"3.4. The voxfusion.io website uses Umami, a privacy-focused analytics service, to collect anonymous aggregate visit statistics.",
 	"privacy.section3.p5":

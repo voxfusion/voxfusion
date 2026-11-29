@@ -1,5 +1,5 @@
-//! The Privacy section: whether anonymous usage events are sent, whether
-//! transcription history is saved, and deleting the history of transcriptions.
+//! The Privacy section: whether transcription history is saved, and deleting
+//! the history of transcriptions.
 
 use gpui_kit::{
     App, AsyncApp, ClickEvent, Div, Entity, InteractiveElement as _, ParentElement as _,
@@ -30,34 +30,6 @@ enum ClearHistory {
 }
 
 pub(super) fn render(window: &mut Window, cx: &mut App) -> Div {
-    let p = palette(cx);
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_6()
-        .child(toggle_option(
-            "analytics",
-            &t(cx, "settings.analytics"),
-            t(cx, "settings.analyticsDescription"),
-            SettingsStore::get(cx).analytics_enabled,
-            |enabled, _, cx| {
-                SettingsStore::update(cx, |settings| settings.analytics_enabled = enabled);
-            },
-            cx,
-        ))
-        .child(
-            div()
-                .type_xs()
-                .text_color(p.txt_hint)
-                .child(text(t(cx, "settings.analyticsNote"))),
-        )
-        .child(history_section(window, cx))
-}
-
-/// Controlling whether future dictations are saved, and clearing existing
-/// saved transcriptions and recordings as a separate action.
-fn history_section(window: &mut Window, cx: &mut App) -> Div {
     let p = palette(cx);
     let save_history = SettingsStore::get(cx).save_transcription_history;
     let save_failed = SettingsStore::save_history_save_failed(cx).then(|| {
@@ -90,9 +62,6 @@ fn history_section(window: &mut Window, cx: &mut App) -> Div {
     });
 
     div()
-        .pt_6()
-        .border_t_1()
-        .border_color(p.border)
         .flex()
         .flex_col()
         .gap_6()

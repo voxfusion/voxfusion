@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 use std::time::{Duration, Instant};
 
+use crate::analytics;
 use crate::backend::{self, AppEvent, UpdateDownloadEvent, UpdateInfo};
 use crate::events;
 use crate::ui::download_format::format_mb;
@@ -29,7 +30,7 @@ pub struct UpdateNotification {
     content_length: Option<u64>,
     bar: Progress,
     _subscription: Subscription,
-    _periodic_check: Task<()>,
+    _periodic_check: Option<Task<()>>,
 }
 
 impl UpdateNotification {
@@ -40,15 +41,18 @@ impl UpdateNotification {
             }
         });
 
-        let periodic_check = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(UPDATE_CHECK_INTERVAL).await;
+        let auto_check = !analytics::do_not_track();
+        let periodic_check = auto_check.then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(UPDATE_CHECK_INTERVAL).await;
 
-                let checked = this.update(cx, |this, cx| this.check_for_updates(cx));
-                if checked.is_err() {
-                    break;
+                    let checked = this.update(cx, |this, cx| this.check_for_updates(cx));
+                    if checked.is_err() {
+                        break;
+                    }
                 }
-            }
+            })
         });
 
         let mut notification = Self {
@@ -63,11 +67,15 @@ impl UpdateNotification {
             _subscription: subscription,
             _periodic_check: periodic_check,
         };
-        notification.check_for_updates(cx);
+        if auto_check {
+            notification.check_for_updates(cx);
+        } else {
+            log::info!(target: "updater", "automatic_checks_disabled_by_do_not_track");
+        }
         notification
     }
 
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         if self.checking || self.downloading {
             log::debug!(
                 target: "updater",

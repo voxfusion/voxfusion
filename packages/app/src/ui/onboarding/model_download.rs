@@ -1,4 +1,4 @@
-//! Step 6: choosing the transcription model and downloading it.
+//! Step 5: choosing the transcription model and downloading it.
 
 use gpui_kit::{
     AnimationExt as _, App, AppContext as _, Context, Div, Entity, EventEmitter, Global,
@@ -739,7 +739,7 @@ impl Render for ModelDownloadStep {
             })
             .child(state);
 
-        step_column("[STEP_06] > MODEL_SELECT", p.ac).child(card(content, cx))
+        step_column("[STEP_05] > MODEL_SELECT", p.ac).child(card(content, cx))
     }
 }
 

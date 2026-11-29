@@ -1,4 +1,4 @@
-//! Step 8: the setup is done.
+//! Step 7: the setup is done.
 
 use gpui_kit::{App, IntoElement, ParentElement as _, Styled as _, div};
 
@@ -43,5 +43,5 @@ pub fn completion_step(cx: &mut App) -> impl IntoElement + use<> {
                 .child(text("> READY_TO_TRANSCRIBE").tracking_wider().center()),
         );
 
-    step_column("[STEP_08] > SETUP_COMPLETE", p.success).child(card(content, cx))
+    step_column("[STEP_07] > SETUP_COMPLETE", p.success).child(card(content, cx))
 }
