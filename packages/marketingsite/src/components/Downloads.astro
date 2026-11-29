@@ -60,6 +60,42 @@ const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download
 			<p class="downloads-hint"><span aria-hidden="true">[i]</span> {t("downloads.hint")}</p>
 		</div>
 
+		<div class="platform-section">
+			<div class="platform-header">
+				<svg class="platform-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+					<path d="M3 5.55 10.65 4.5v7.05H3V5.55zm0 12.9 7.65 1.05v-7.05H3v6zm8.55 1.17L21 21v-8.55h-9.45v7.17zm0-15.24v7.17H21V3l-9.45 1.38z"/>
+				</svg>
+				<span class="platform-name">{t("downloads.windows.title")}</span>
+			</div>
+
+			<div class="download-grid">
+				<div class="download-card">
+					<div class="card-index">01</div>
+					<div class="card-content">
+						<h3 class="card-title">{t("downloads.windows.installer")}</h3>
+						<p class="card-description">{t("downloads.windows.installer.description")}</p>
+					</div>
+					<a href={`${baseUrl}/VoxFusion-latest-windows-x64-setup.exe`} class="download-btn" aria-label="Download VoxFusion installer for Windows x64, EXE" data-umami-event="download_exe" data-umami-event-variant="windows_x64_installer">
+						<span class="btn-icon">↓</span>
+						<span>.exe</span>
+					</a>
+				</div>
+
+				<div class="download-card">
+					<div class="card-index">02</div>
+					<div class="card-content">
+						<h3 class="card-title">{t("downloads.windows.portable")}</h3>
+						<p class="card-description">{t("downloads.windows.portable.description")}</p>
+					</div>
+					<a href={`${baseUrl}/VoxFusion-latest-windows-x64.zip`} class="download-btn secondary" aria-label="Download VoxFusion portable archive for Windows x64, ZIP" data-umami-event="download_zip" data-umami-event-variant="windows_x64_portable">
+						<span class="btn-icon">↓</span>
+						<span>.zip</span>
+					</a>
+				</div>
+			</div>
+			<p class="downloads-hint"><span aria-hidden="true">[i]</span> {t("downloads.windows.hint")}</p>
+		</div>
+
 	</div>
 </main>
 
