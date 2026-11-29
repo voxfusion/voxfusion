@@ -3,6 +3,7 @@ mod domain;
 pub mod native;
 
 pub use api::*;
+pub use native::cleanup_os_supported;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use domain::browser_domain;
 pub use domain::{domain_lookup_groups, normalize_domain, normalize_storage_domain};
@@ -22,6 +23,14 @@ pub fn init(backend: SharedBackend, updater: SharedUpdater, cx: &mut App) {
 
 pub fn backend(cx: &App) -> SharedBackend {
     cx.global::<GlobalBackend>().backend.clone()
+}
+
+/// Synchronously propagates the text cleanup toggle to the active backend when
+/// initialized so mid-transcription toggle-offs take effect immediately.
+pub fn sync_cleanup_enabled(cx: &App, enabled: bool) {
+    if let Some(global) = cx.try_global::<GlobalBackend>() {
+        global.backend.set_cleanup_enabled(enabled);
+    }
 }
 
 pub fn updater(cx: &App) -> SharedUpdater {

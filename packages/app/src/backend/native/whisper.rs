@@ -10,7 +10,7 @@ use whisper_rs::{
 };
 
 use super::db::DbState;
-use super::{apps, audio, engine_worker, models, parakeet, sites};
+use super::{apps, audio, cleanup, engine_worker, models, parakeet, sites};
 use crate::backend::TranscriptionResult;
 
 #[cfg(target_os = "windows")]
@@ -341,11 +341,13 @@ impl Drop for DiscardOnDrop<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn transcribe_audio(
     db_state: &DbState,
     active: &models::ActiveModel,
     audio_path: &Path,
     bundle_id: Option<&str>,
+    app_name: Option<&str>,
     domain: Option<&str>,
     fallback_style: &str,
     retain_recording: bool,
@@ -393,15 +395,16 @@ pub fn transcribe_audio(
         (style_key, default_dict, app_dict, site_dict)
     };
 
-    let (text, warm, load_ms, infer_ms) = match model.engine {
+    let (mut text, detected_lang, warm, load_ms, infer_ms) = match model.engine {
         models::Engine::Parakeet => {
             let dictionary = merge_dictionaries(
                 default_dict.as_deref(),
                 app_dict.as_deref(),
                 site_dict.as_deref(),
             );
-            let out = parakeet::transcribe(&model_path, audio_path, &audio_data, dictionary.as_deref())?;
-            (out.text, out.warm, out.load_ms, out.infer_ms)
+            let out =
+                parakeet::transcribe(&model_path, audio_path, &audio_data, dictionary.as_deref())?;
+            (out.text, None, out.warm, out.load_ms, out.infer_ms)
         }
         models::Engine::Qwen3 => {
             // Prioritize matching site and app entries ahead of global entries
@@ -411,8 +414,13 @@ pub fn transcribe_audio(
                 app_dict.as_deref(),
                 default_dict.as_deref(),
             );
-            let out = parakeet::transcribe_qwen3(&model_path, audio_path, &audio_data, dictionary.as_deref())?;
-            (out.text, out.warm, out.load_ms, out.infer_ms)
+            let out = parakeet::transcribe_qwen3(
+                &model_path,
+                audio_path,
+                &audio_data,
+                dictionary.as_deref(),
+            )?;
+            (out.text, None, out.warm, out.load_ms, out.infer_ms)
         }
         models::Engine::Whisper => {
             let dictionary = merge_dictionaries(
@@ -422,12 +430,75 @@ pub fn transcribe_audio(
             );
             transcribe_whisper(&model_path, &audio_data, &style_key, dictionary.as_deref())?
         }
+        models::Engine::Llama => {
+            return Err("Text cleanup models cannot be used for speech transcription.".to_string());
+        }
     };
+
+    let mut cleanup_ms = 0u64;
+    if cleanup::is_enabled() && !text.trim().is_empty() {
+        let language_ok = match detected_lang.as_deref() {
+            Some(lang) => cleanup::supports_language(lang),
+            None => cleanup::supports_script(&text),
+        };
+        if !language_ok {
+            log::info!(
+                target: "cleanup",
+                "cleanup_skipped_unsupported_language lang={:?}",
+                detected_lang
+            );
+        } else if cleanup::engine_available() {
+            match models::begin_cleanup() {
+                Ok((_cleanup_model, cleanup_path, _cleanup_guard)) => {
+                    match cleanup::clean_text(
+                        &cleanup_path,
+                        app_name,
+                        domain,
+                        &style_key,
+                        &text,
+                    ) {
+                        Ok(outcome) => {
+                            let warm = outcome.warm;
+                            let load_ms = outcome.load_ms;
+                            let infer_ms = outcome.infer_ms;
+                            if cleanup::apply_if_epoch_active(
+                                outcome.epoch,
+                                &mut text,
+                                outcome.text,
+                            ) {
+                                cleanup_ms = load_ms + infer_ms;
+                                log::info!(
+                                    target: "cleanup",
+                                    "cleanup_applied warm={warm} load_ms={load_ms} infer_ms={infer_ms} style={style_key} lang={:?}",
+                                    detected_lang
+                                );
+                            } else {
+                                log::info!(
+                                    target: "cleanup",
+                                    "cleanup_discarded_disabled"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                target: "cleanup",
+                                "cleanup_failed_fallback error={error}"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::debug!(target: "cleanup", "cleanup_not_ready reason={error}");
+                }
+            }
+        }
+    }
+
     let processing_time_ms = start.elapsed().as_millis() as i64;
 
     log::info!(
         target: "engine",
-        "transcription_stage_timings model={} engine={} warm={warm} read_ms={read_ms} load_ms={load_ms} infer_ms={infer_ms} total_ms={processing_time_ms} audio_duration_ms={:?}",
+        "transcription_stage_timings model={} engine={} warm={warm} read_ms={read_ms} load_ms={load_ms} infer_ms={infer_ms} cleanup_ms={cleanup_ms} total_ms={processing_time_ms} audio_duration_ms={:?}",
         model.id,
         model.engine.as_str(),
         audio_duration_ms
@@ -520,7 +591,7 @@ pub(super) fn run_whisper_with_state(
     style_key: &str,
     dictionary: Option<&str>,
     thread_count: i32,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     // Only run an explicit pre-pass language detect when a non-default style
     // needs the detected language to pick its localized style prompt. For the
     // default (neutral) style, `style_prompt_text` is always empty, so let
@@ -577,6 +648,10 @@ pub(super) fn run_whisper_with_state(
         .full(params, audio_data)
         .map_err(|e| format!("Transcription failed: {}", e))?;
 
+    let final_lang = detected_lang.or_else(|| {
+        whisper_rs::get_lang_str(state.full_lang_id_from_state()).map(str::to_string)
+    });
+
     let num_segments = state.full_n_segments();
     let mut text = String::new();
     for i in 0..num_segments {
@@ -588,7 +663,7 @@ pub(super) fn run_whisper_with_state(
         }
     }
 
-    Ok(text.trim().to_string())
+    Ok((text.trim().to_string(), final_lang))
 }
 
 fn transcribe_whisper(
@@ -596,7 +671,7 @@ fn transcribe_whisper(
     audio_data: &[f32],
     style_key: &str,
     dictionary: Option<&str>,
-) -> Result<(String, bool, u64, u64), String> {
+) -> Result<(String, Option<String>, bool, u64, u64), String> {
     let thread_count = optimal_thread_count();
 
     match engine_worker::transcribe_whisper(
@@ -606,7 +681,15 @@ fn transcribe_whisper(
         dictionary,
         thread_count,
     )? {
-        Some(res) => return Ok((res.text, res.warm, res.load_ms, res.infer_ms)),
+        Some(res) => {
+            return Ok((
+                res.text,
+                res.detected_lang,
+                res.warm,
+                res.load_ms,
+                res.infer_ms,
+            ));
+        }
         None => {}
     }
 
@@ -621,10 +704,10 @@ fn transcribe_whisper(
             .map_err(|e| format!("Failed to create state: {}", e))?;
         let load_ms = t_load.elapsed().as_millis() as u64;
         let t_infer = Instant::now();
-        let text =
+        let (text, lang) =
             run_whisper_with_state(&mut state, audio_data, style_key, dictionary, thread_count)?;
         let infer_ms = t_infer.elapsed().as_millis() as u64;
-        Ok((text, warm, load_ms, infer_ms))
+        Ok((text, lang, warm, load_ms, infer_ms))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -633,11 +716,11 @@ fn transcribe_whisper(
         let (_ctx, mut state) = load_whisper_context(model_path)?;
         let load_ms = t_load.elapsed().as_millis() as u64;
         let t_infer = Instant::now();
-        let text =
+        let (text, lang) =
             run_whisper_with_state(&mut state, audio_data, style_key, dictionary, thread_count)?;
         let infer_ms = t_infer.elapsed().as_millis() as u64;
         crate::memory::release_free_pages();
-        Ok((text, false, load_ms, infer_ms))
+        Ok((text, lang, false, load_ms, infer_ms))
     }
 }
 

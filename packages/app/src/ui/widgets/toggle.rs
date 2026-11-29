@@ -41,17 +41,26 @@ pub fn toggle_option(
                 )
                 .child(div().text_color(p.txt_hint).child(text(description))),
         )
-        .child(Switch {
-            id: id.into(),
-            enabled,
-            on_change: Box::new(on_change),
-        })
+        .child(switch(id, enabled, on_change))
+}
+
+/// Standalone animated switch control for cards that lay out their own label.
+pub fn switch(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> Switch {
+    Switch {
+        id: id.into(),
+        enabled,
+        on_change: Box::new(on_change),
+    }
 }
 
 /// The switch is built once it is laid out, where it can keep the focus
 /// handle that Tab moves to.
 #[derive(IntoElement)]
-struct Switch {
+pub struct Switch {
     id: ElementId,
     enabled: bool,
     on_change: Box<dyn Fn(bool, &mut Window, &mut App)>,

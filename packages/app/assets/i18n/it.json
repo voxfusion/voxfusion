@@ -211,5 +211,15 @@
 	"update.newVersion": "Versione",
 	"update.downloading": "Download dell'aggiornamento in corso...",
 	"update.ignore": "Ignora",
-	"update.downloadAndRestart": "Scarica e riavvia"
+	"update.downloadAndRestart": "Scarica e riavvia",
+	"settings.textCleanup": "Pulizia del testo",
+	"settings.textCleanupDescription": "Pulisce opzionalmente le trascrizioni sul dispositivo: rimuove parole riempitive, ripetizioni e autocorrezioni parlate e applica gli stili a ogni modello di trascrizione.",
+	"settings.cleanupUnavailable": "Non disponibile",
+	"settings.cleanupRequiresMacos": "La pulizia locale del testo richiede macOS 13.3 o successivo.",
+	"settings.cleanupEngineMissing": "Il motore llama-server necessario per la pulizia locale del testo manca in questa build. Reinstalla VoxFusion o esegui packages/app/scripts/fetch-llama-engine.sh in sviluppo.",
+	"settings.modelStylesWhisperOrCleanup": "Gli stili funzionano con Whisper o con la pulizia locale del testo attiva.",
+	"style.cleanupTitle": "Pulizia locale del testo",
+	"style.cleanupDescription": "Rimuove localmente intercalari, ripetizioni e autocorrezioni parlate e applica i toni Professionale e Casual a tutti i modelli di trascrizione.",
+	"style.cleanupDownloadNote": "Download locale una tantum ({{size}}). Funziona offline in EN, DE, ES, FR, ZH, RU, JA.",
+	"style.agentsWhisperOnly": "Lo stile Agenti si applica solo ai modelli Whisper. Con la pulizia locale del testo attiva si applicano Predefinito, Professionale e Casual."
 }

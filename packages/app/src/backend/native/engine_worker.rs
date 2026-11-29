@@ -47,12 +47,13 @@ enum WorkerEngine {
     Qwen3,
 }
 
-impl From<Engine> for WorkerEngine {
-    fn from(engine: Engine) -> Self {
+impl WorkerEngine {
+    fn from_engine(engine: Engine) -> Option<Self> {
         match engine {
-            Engine::Whisper => WorkerEngine::Whisper,
-            Engine::Parakeet => WorkerEngine::Parakeet,
-            Engine::Qwen3 => WorkerEngine::Qwen3,
+            Engine::Whisper => Some(WorkerEngine::Whisper),
+            Engine::Parakeet => Some(WorkerEngine::Parakeet),
+            Engine::Qwen3 => Some(WorkerEngine::Qwen3),
+            Engine::Llama => None,
         }
     }
 }
@@ -93,6 +94,8 @@ struct WorkerResponse {
     #[serde(default)]
     text: String,
     #[serde(default)]
+    detected_lang: Option<String>,
+    #[serde(default)]
     error: String,
     #[serde(default)]
     warm: bool,
@@ -104,6 +107,7 @@ struct WorkerResponse {
 
 pub struct WorkerInference {
     pub text: String,
+    pub detected_lang: Option<String>,
     pub warm: bool,
     pub load_ms: u64,
     pub infer_ms: u64,
@@ -716,6 +720,7 @@ pub fn transcribe_parakeet(
     }
     Ok(Some(WorkerInference {
         text: resp.text,
+        detected_lang: resp.detected_lang,
         warm: resp.warm,
         load_ms: resp.load_ms,
         infer_ms: resp.infer_ms,
@@ -753,6 +758,7 @@ pub fn transcribe_qwen3(
     }
     Ok(Some(WorkerInference {
         text: resp.text,
+        detected_lang: resp.detected_lang,
         warm: resp.warm,
         load_ms: resp.load_ms,
         infer_ms: resp.infer_ms,
@@ -785,6 +791,7 @@ pub fn transcribe_whisper(
     }
     Ok(Some(WorkerInference {
         text: resp.text,
+        detected_lang: resp.detected_lang,
         warm: resp.warm,
         load_ms: resp.load_ms,
         infer_ms: resp.infer_ms,
@@ -807,7 +814,9 @@ pub fn warm_model_async(active: models::ActiveModel, model_id: String) {
     let Ok(model_path) = models::model_path(spec) else {
         return;
     };
-    let engine = WorkerEngine::from(spec.engine);
+    let Some(engine) = WorkerEngine::from_engine(spec.engine) else {
+        return;
+    };
     let lib_path = if matches!(engine, WorkerEngine::Parakeet | WorkerEngine::Qwen3) {
         let Some(lib) = parakeet::resolve_library() else {
             return;
@@ -1100,6 +1109,7 @@ fn handle_warm(
                 WorkerResponse {
                     ok: true,
                     text: String::new(),
+                    detected_lang: None,
                     error: String::new(),
                     warm,
                     load_ms,
@@ -1135,6 +1145,7 @@ fn handle_warm(
                 WorkerResponse {
                     ok: true,
                     text: String::new(),
+                    detected_lang: None,
                     error: String::new(),
                     warm,
                     load_ms,
@@ -1165,6 +1176,7 @@ fn handle_warm(
             WorkerResponse {
                 ok: true,
                 text: String::new(),
+                detected_lang: None,
                 error: String::new(),
                 warm,
                 load_ms,
@@ -1248,6 +1260,7 @@ fn handle_parakeet(
             Ok(text) => WorkerResponse {
                 ok: true,
                 text,
+                detected_lang: None,
                 error: String::new(),
                 warm,
                 load_ms,
@@ -1311,6 +1324,7 @@ fn handle_qwen3(
             Ok(text) => WorkerResponse {
                 ok: true,
                 text,
+                detected_lang: None,
                 error: String::new(),
                 warm,
                 load_ms,
@@ -1364,9 +1378,10 @@ fn handle_whisper(
     };
     let t0 = Instant::now();
     match whisper::run_whisper_with_state(state, pcm, style_key, dictionary, threads) {
-        Ok(text) => WorkerResponse {
+        Ok((text, detected_lang)) => WorkerResponse {
             ok: true,
             text,
+            detected_lang,
             error: String::new(),
             warm,
             load_ms,
@@ -1380,6 +1395,7 @@ fn err_resp(error: String) -> WorkerResponse {
     WorkerResponse {
         ok: false,
         text: String::new(),
+        detected_lang: None,
         error,
         warm: false,
         load_ms: 0,

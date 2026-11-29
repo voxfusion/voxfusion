@@ -3,13 +3,16 @@
 # Builds VoxFusion.app and, on request, the files a release publishes.
 #
 # Usage: packages/app/scripts/bundle-macos.sh [--target <rust target>] [--debug]
-#                                             [--engine-dir <dir>] [--dmg] [--updater]
+#                                             [--engine-dir <dir>] [--llama-dir <dir>]
+#                                             [--dmg] [--updater]
 #
 #   --target      aarch64-apple-darwin | x86_64-apple-darwin (default: the
 #                 host, built in the same directory `cargo build` uses)
 #   --debug       bundle the debug build instead of the release build
 #   --engine-dir  directory with the Parakeet engine files to put in
 #                 Contents/Resources/bin (see build-parakeet-engine.sh)
+#   --llama-dir   directory with the llama-server engine files to put in
+#                 Contents/Resources/bin/llama (see fetch-llama-engine.sh)
 #   --dmg         also create VoxFusion.dmg
 #   --updater     also create VoxFusion.app.tar.gz and its signature, in the
 #                 format installed copies download and verify
@@ -39,6 +42,7 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET=""
 PROFILE="release"
 ENGINE_DIR=""
+LLAMA_DIR=""
 MAKE_DMG=0
 MAKE_UPDATER=0
 
@@ -47,6 +51,7 @@ while [ $# -gt 0 ]; do
     --target) TARGET="$2"; shift 2 ;;
     --debug) PROFILE="debug"; shift ;;
     --engine-dir) ENGINE_DIR="$2"; shift 2 ;;
+    --llama-dir) LLAMA_DIR="$2"; shift 2 ;;
     --dmg) MAKE_DMG=1; shift ;;
     --updater) MAKE_UPDATER=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
@@ -116,8 +121,30 @@ if [ -n "$ENGINE_DIR" ]; then
 
   # Every Mach-O in the bundle has to be signed before the bundle itself.
   for file in "$APP/Contents/Resources/bin"/*; do
-    codesign "${SIGN_FLAGS[@]}" "$file"
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+      codesign "${SIGN_FLAGS[@]}" "$file"
+    fi
   done
+fi
+
+if [ -n "$LLAMA_DIR" ]; then
+  mkdir -p "$APP/Contents/Resources/bin/llama"
+  cp -a "$LLAMA_DIR"/* "$APP/Contents/Resources/bin/llama/"
+
+  # Sign dylibs first, then the executable (skipping symlinks and text files
+  # such as LICENSE.txt, which codesign treats as non-Mach-O).
+  for file in "$APP/Contents/Resources/bin/llama"/*.dylib; do
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+      codesign "${SIGN_FLAGS[@]}" "$file"
+    fi
+  done
+  if [ -f "$APP/Contents/Resources/bin/llama/llama-server" ]; then
+    LLAMA_SIGN_FLAGS=("${SIGN_FLAGS[@]}")
+    if [ "$SIGN_IDENTITY" = "-" ] && [ "${HARDENED_RUNTIME:-0}" = "1" ]; then
+      LLAMA_SIGN_FLAGS+=(--entitlements macos/llama-entitlements.plist)
+    fi
+    codesign "${LLAMA_SIGN_FLAGS[@]}" "$APP/Contents/Resources/bin/llama/llama-server"
+  fi
 fi
 
 # The entitlements are what let the hardened runtime use the microphone and

@@ -140,17 +140,27 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    #[default]
+    Transcription,
+    Cleanup,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub engine: String,
+    #[serde(default)]
+    pub kind: ModelKind,
     pub size_label: String,
     pub languages: String,
     pub experimental: bool,
     pub recommended: bool,
     /// Whether this build has the engine that runs the model. Release builds
-    /// bundle Parakeet's; a development build may not have it.
+    /// bundle Parakeet's and llama-server; a development build may not have them.
     #[serde(default = "engine_present")]
     pub available: bool,
     pub downloaded: bool,
@@ -184,6 +194,7 @@ pub struct ModelDownloadProgress {
 }
 
 pub const DEFAULT_MODEL_ID: &str = "whisper-large-v3-turbo";
+pub const CLEANUP_MODEL_ID: &str = "spokenly-cleanup-1";
 pub const DOWNLOAD_IN_PROGRESS_ERROR: &str = "download already in progress";
 pub const DOWNLOAD_CANCELLED_ERROR: &str = "Download cancelled";
 
@@ -323,10 +334,15 @@ pub trait Backend: Send + Sync + 'static {
     /// Transcribes the recording at `audio_path`. When `retain_recording` is
     /// false, the recording is deleted as soon as transcription finishes,
     /// whether it succeeds or fails, without pruning older saved recordings.
+    /// When local text cleanup is enabled via [`Backend::set_cleanup_enabled`]
+    /// and the cleanup model is available, runs post-transcription cleanup
+    /// before returning.
+    #[allow(clippy::too_many_arguments)]
     fn transcribe_audio(
         &self,
         audio_path: PathBuf,
         bundle_id: Option<String>,
+        app_name: Option<String>,
         domain: Option<String>,
         fallback_style: String,
         retain_recording: bool,
@@ -340,6 +356,12 @@ pub trait Backend: Send + Sync + 'static {
     /// Pre-warms the active transcription model on a background thread so
     /// recording start or model activation hides model load and Metal setup.
     fn warm_active_model(&self) {}
+    /// Updates the authoritative backend text cleanup toggle. Disabling stops
+    /// any idle, starting, or in-flight cleanup worker immediately.
+    fn set_cleanup_enabled(&self, _enabled: bool) {}
+    /// Pre-warms the local text cleanup model on a background thread when
+    /// cleanup is enabled and the model is downloaded.
+    fn warm_cleanup_model(&self) {}
     /// Saves `result` to the history along with the recording at
     /// `audio_path` it was transcribed from, which goes when it is deleted.
     /// Holds `may_save` across the storage commit so an opt-out cannot overlap

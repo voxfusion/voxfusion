@@ -42,6 +42,7 @@ pub struct Settings {
     pub muffle_media_while_recording: bool,
     pub recording_sounds_enabled: bool,
     pub default_style: String,
+    pub text_cleanup_enabled: bool,
     pub save_transcription_history: bool,
     pub onboarding_complete: bool,
     pub onboarding_step: u32,
@@ -60,6 +61,7 @@ impl Default for Settings {
             muffle_media_while_recording: false,
             recording_sounds_enabled: false,
             default_style: "default".into(),
+            text_cleanup_enabled: false,
             save_transcription_history: true,
             onboarding_complete: false,
             onboarding_step: 1,
@@ -117,6 +119,8 @@ impl Settings {
             recording_sounds_enabled: parse(get("recordingSoundsEnabled"))
                 .unwrap_or(defaults.recording_sounds_enabled),
             default_style,
+            text_cleanup_enabled: parse(get("textCleanupEnabled"))
+                .unwrap_or(defaults.text_cleanup_enabled),
             save_transcription_history: parse(get("saveTranscriptionHistory"))
                 .unwrap_or(defaults.save_transcription_history),
             onboarding_complete,
@@ -317,6 +321,13 @@ pub fn set_muffle_media(cx: &mut App, enabled: bool) {
         if enabled {
             settings.mute_media_while_recording = false;
         }
+    });
+}
+
+pub fn set_text_cleanup_enabled(cx: &mut App, enabled: bool) {
+    crate::backend::sync_cleanup_enabled(cx, enabled);
+    SettingsStore::update(cx, |settings| {
+        settings.text_cleanup_enabled = enabled;
     });
 }
 

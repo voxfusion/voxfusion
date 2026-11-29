@@ -4,6 +4,7 @@
 mod apps;
 mod audio;
 mod browser;
+mod cleanup;
 mod db;
 mod engine_worker;
 mod hotkeys;
@@ -26,6 +27,9 @@ use crate::backend::{
     Transcription, TranscriptionCursor, TranscriptionPage, TranscriptionResult,
 };
 
+pub use cleanup::{
+    begin_shutdown as shutdown_cleanup_worker, os_supported as cleanup_os_supported,
+};
 pub use engine_worker::{
     evict as evict_engine_worker, run_if_asked as run_engine_worker_if_asked,
 };
@@ -70,7 +74,10 @@ impl NativeBackend {
         #[cfg(target_os = "macos")]
         {
             crate::platform::accessibility_watcher::setup(&events);
-            crate::platform::memory_pressure::watch(engine_worker::evict);
+            crate::platform::memory_pressure::watch(|reason| {
+                engine_worker::evict(reason);
+                cleanup::evict(reason);
+            });
             media::watch_audio_devices(&events);
             log::info!(target: "runtime", "macos_listeners_setup");
         }
@@ -171,6 +178,7 @@ impl Backend for NativeBackend {
         &self,
         audio_path: PathBuf,
         bundle_id: Option<String>,
+        app_name: Option<String>,
         domain: Option<String>,
         fallback_style: String,
         retain_recording: bool,
@@ -180,6 +188,7 @@ impl Backend for NativeBackend {
             &self.active_model,
             &audio_path,
             bundle_id.as_deref(),
+            app_name.as_deref(),
             domain.as_deref(),
             &fallback_style,
             retain_recording,
@@ -193,11 +202,20 @@ impl Backend for NativeBackend {
     fn begin_shutdown(&self) {
         audio::begin_shutdown();
         engine_worker::begin_shutdown();
+        cleanup::begin_shutdown();
     }
 
     fn warm_active_model(&self) {
         let model_id = models::active_model_id(&self.active_model);
         engine_worker::warm_model_async(self.active_model.clone(), model_id);
+    }
+
+    fn set_cleanup_enabled(&self, enabled: bool) {
+        cleanup::set_enabled(enabled);
+    }
+
+    fn warm_cleanup_model(&self) {
+        cleanup::warm_async();
     }
 
     fn save_transcription(

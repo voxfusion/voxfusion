@@ -211,5 +211,15 @@
 	"update.newVersion": "版本",
 	"update.downloading": "正在下载更新...",
 	"update.ignore": "忽略",
-	"update.downloadAndRestart": "下载并重启"
+	"update.downloadAndRestart": "下载并重启",
+	"settings.textCleanup": "文本清理",
+	"settings.textCleanupDescription": "可选的本地文本清理：去除口头禅、重复词和口述更正，并将风格应用到所有转录模型。",
+	"settings.cleanupUnavailable": "不可用",
+	"settings.cleanupRequiresMacos": "本地文本清理需要 macOS 13.3 或更高版本。",
+	"settings.cleanupEngineMissing": "当前构建缺少本地文本清理所需的 llama-server 引擎。请重新安装 VoxFusion，或在开发环境中运行 packages/app/scripts/fetch-llama-engine.sh。",
+	"settings.modelStylesWhisperOrCleanup": "风格适用于 Whisper，或在开启本地文本清理后适用于所有模型。",
+	"style.cleanupTitle": "本地文本清理",
+	"style.cleanupDescription": "在设备上自动去除口头禅、重复词和口述更正，并将专业和随意风格应用到所有转录模型。",
+	"style.cleanupDownloadNote": "一次性本地下载（{{size}}）。支持离线处理 EN、DE、ES、FR、ZH、RU、JA。",
+	"style.agentsWhisperOnly": "智能体风格仅适用于 Whisper 模型。开启本地文本清理后，默认、专业和随意风格均可生效。"
 }

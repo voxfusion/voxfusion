@@ -30,6 +30,7 @@ impl RecordingMode {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Target {
     pub bundle_id: Option<String>,
+    pub app_name: Option<String>,
     pub domain: Option<String>,
 }
 
@@ -39,6 +40,7 @@ impl Target {
         match frontmost {
             Some(app) if !app.bundle_id.is_empty() && app.bundle_id != APP_IDENTIFIER => Self {
                 bundle_id: Some(app.bundle_id),
+                app_name: (!app.name.trim().is_empty()).then_some(app.name),
                 domain: app.domain,
             },
             _ => Self::default(),
@@ -400,6 +402,7 @@ mod tests {
             Target::of(Some(app("com.apple.Safari", Some("github.com")))),
             Target {
                 bundle_id: Some("com.apple.Safari".into()),
+                app_name: Some("App".into()),
                 domain: Some("github.com".into()),
             }
         );

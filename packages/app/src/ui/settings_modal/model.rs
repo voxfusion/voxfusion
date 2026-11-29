@@ -11,10 +11,11 @@ use std::time::Instant;
 
 use crate::analytics;
 use crate::backend::{
-    self, AppEvent, DOWNLOAD_CANCELLED_ERROR, DOWNLOAD_IN_PROGRESS_ERROR, ModelDownloadProgress,
-    ModelInfo, command_error,
+    self, AppEvent, CLEANUP_MODEL_ID, DOWNLOAD_CANCELLED_ERROR, DOWNLOAD_IN_PROGRESS_ERROR,
+    ModelDownloadProgress, ModelInfo, ModelKind, command_error,
 };
 use crate::events;
+use crate::settings::{self, SettingsStore};
 use crate::ui::download_format::{SizeUnit, format_eta, format_mb, format_storage};
 use crate::ui::motion::Transitions as _;
 use crate::ui::text::{TypeScale as _, text};
@@ -22,6 +23,7 @@ use crate::ui::theme::palette;
 use crate::ui::widgets::focus::{focus_ring, focus_visible, keyed_focus_handle};
 use crate::ui::widgets::model_summary::model_summary;
 use crate::ui::widgets::progress_bar::{Progress, progress_bar};
+use crate::ui::widgets::toggle::switch;
 use crate::ui::widgets::{icon, spinning};
 use crate::ui::{t, t_upper, t_with};
 
@@ -141,19 +143,24 @@ pub(super) struct ModelSettings {
     error: Option<ModelError>,
     last_samples: HashMap<String, Sample>,
     cancel_requested: HashSet<String>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl ModelSettings {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
-        let subscription = cx.subscribe(&events::hub(cx), |this, _, event, cx| match event {
-            AppEvent::ModelDownloadProgress(progress) => this.handle_progress(progress, cx),
-            AppEvent::ModelVerifying { model_id } => this.handle_verifying(model_id, cx),
-            AppEvent::ModelDownloadStopped { model_id } => this.handle_download_stopped(model_id, cx),
-            AppEvent::ModelRemoved { model_id, .. } => this.handle_removed(model_id, cx),
-            AppEvent::ActiveModelChanged => this.refresh(cx),
-            _ => {}
-        });
+        let subscriptions = [
+            cx.subscribe(&events::hub(cx), |this, _, event, cx| match event {
+                AppEvent::ModelDownloadProgress(progress) => this.handle_progress(progress, cx),
+                AppEvent::ModelVerifying { model_id } => this.handle_verifying(model_id, cx),
+                AppEvent::ModelDownloadStopped { model_id } => {
+                    this.handle_download_stopped(model_id, cx)
+                }
+                AppEvent::ModelRemoved { model_id, .. } => this.handle_removed(model_id, cx),
+                AppEvent::ActiveModelChanged => this.refresh(cx),
+                _ => {}
+            }),
+            cx.observe(&SettingsStore::entity(cx), |_, _, cx| cx.notify()),
+        ];
 
         let mut section = Self {
             models: Vec::new(),
@@ -169,10 +176,31 @@ impl ModelSettings {
             error: None,
             last_samples: HashMap::new(),
             cancel_requested: HashSet::new(),
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         };
         section.refresh(cx);
         section
+    }
+
+    fn cleanup_active(&self, cx: &App) -> bool {
+        SettingsStore::get(cx).text_cleanup_enabled
+            && self
+                .models
+                .iter()
+                .any(|model| model.kind == ModelKind::Cleanup && model.downloaded && model.available)
+    }
+
+    fn set_cleanup_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        settings::set_text_cleanup_enabled(cx, enabled);
+        analytics::capture(
+            cx,
+            "text_cleanup_toggled",
+            &[("enabled", if enabled { "true" } else { "false" }.into())],
+        );
+        if enabled {
+            backend::call(cx, |backend| backend.warm_cleanup_model()).detach();
+        }
+        cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -340,6 +368,9 @@ impl ModelSettings {
         if self.confirming_remove.as_deref() == Some(model_id) {
             self.confirming_remove = None;
         }
+        if model_id == CLEANUP_MODEL_ID && SettingsStore::get(cx).text_cleanup_enabled {
+            settings::set_text_cleanup_enabled(cx, false);
+        }
         self.refresh(cx);
         cx.notify();
     }
@@ -364,6 +395,10 @@ impl ModelSettings {
         );
         cx.notify();
 
+        let is_available_cleanup = self.models.iter().any(|model| {
+            model.id == model_id && model.kind == ModelKind::Cleanup && model.available
+        });
+
         let download = backend::call(cx, {
             let model_id = model_id.clone();
             move |backend| backend.download_model(&model_id)
@@ -371,6 +406,20 @@ impl ModelSettings {
 
         cx.spawn(async move |this, cx| {
             let result = download.await;
+
+            if result.is_ok() && is_available_cleanup {
+                // Auto-enable and pre-warm even if the user closed Settings
+                // before the download completed.
+                cx.update(|cx| {
+                    settings::set_text_cleanup_enabled(cx, true);
+                    analytics::capture(
+                        cx,
+                        "text_cleanup_toggled",
+                        &[("enabled", "true".into())],
+                    );
+                    backend::call(cx, |backend| backend.warm_cleanup_model()).detach();
+                });
+            }
 
             this.update(cx, |this, cx| {
                 let was_cancelled = this.cancel_requested.remove(&model_id);
@@ -529,6 +578,9 @@ impl ModelSettings {
             // ModelRemoved, even if this modal closed while deleting.
             if let Ok(freed_bytes) = result {
                 cx.update(|cx| {
+                    if model_id == CLEANUP_MODEL_ID && SettingsStore::get(cx).text_cleanup_enabled {
+                        settings::set_text_cleanup_enabled(cx, false);
+                    }
                     events::emit(
                         cx,
                         AppEvent::ModelRemoved {
@@ -599,6 +651,42 @@ impl ModelSettings {
         let p = palette(cx);
         let status = div().flex().items_center().gap_1p5().type_xs();
 
+        if self.is_downloading(&model.id) {
+            return None;
+        }
+
+        let model_id = model.id.clone();
+        let removing = self.removing_id.as_deref() == Some(model.id.as_str());
+
+        if model.kind == ModelKind::Cleanup {
+            if !model.available {
+                return Some(
+                    status
+                        .text_color(p.txt_hint)
+                        .child(text(t_upper(cx, "settings.cleanupUnavailable")).tracking_wider())
+                        .into_any_element(),
+                );
+            }
+            if model.downloaded {
+                let enabled = SettingsStore::get(cx).text_cleanup_enabled;
+                let toggle_id = SharedString::from(format!("toggle-cleanup-{}", model.id));
+                let entity = cx.entity().downgrade();
+                return Some(
+                    div()
+                        .when(removing, |box_el| box_el.opacity(0.5))
+                        .child(switch(toggle_id, enabled, move |next, _, cx| {
+                            if removing {
+                                return;
+                            }
+                            let _ = entity.update(cx, |this, cx| {
+                                this.set_cleanup_enabled(next, cx);
+                            });
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+
         if model.active {
             return Some(
                 status
@@ -608,12 +696,6 @@ impl ModelSettings {
                     .into_any_element(),
             );
         }
-        if self.is_downloading(&model.id) {
-            return None;
-        }
-
-        let model_id = model.id.clone();
-        let removing = self.removing_id.as_deref() == Some(model.id.as_str());
 
         if !model.downloaded {
             let download_id = SharedString::from(format!("download-{}", model.id));
@@ -820,17 +902,20 @@ impl ModelSettings {
         let p = palette(cx);
         let size = model_storage_label(model, cx);
 
-        if model.active {
+        if model.kind == ModelKind::Transcription && model.active {
             let has_other_downloaded = self.models.iter().any(|other| {
-                other.id != model.id
+                other.kind == ModelKind::Transcription
+                    && other.id != model.id
                     && other.downloaded
                     && other.available
                     && !other.experimental
             });
-            let has_other_selectable = self
-                .models
-                .iter()
-                .any(|other| other.id != model.id && other.available && !other.experimental);
+            let has_other_selectable = self.models.iter().any(|other| {
+                other.kind == ModelKind::Transcription
+                    && other.id != model.id
+                    && other.available
+                    && !other.experimental
+            });
             let explanation_key = if has_other_downloaded {
                 "settings.modelRemoveActiveNote"
             } else if has_other_selectable {
@@ -1069,6 +1154,7 @@ impl ModelSettings {
     fn render_model(
         &self,
         model: &ModelInfo,
+        cleanup_active: bool,
         focus_cancel: bool,
         focus_remove: bool,
         window: &mut Window,
@@ -1082,13 +1168,14 @@ impl ModelSettings {
             .get(&model.id)
             .map(|download| self.render_download(&model.id, download, window, cx));
         let storage = self.render_storage(model, focus_cancel, focus_remove, window, cx);
+        let highlighted = model.active || (model.kind == ModelKind::Cleanup && cleanup_active);
 
         div()
             .id(SharedString::from(model.id.clone()))
             .border_1()
             .p_4()
             .map(|card| {
-                if model.active {
+                if highlighted {
                     card.border_color(p.ac).bg(p.ac_bg)
                 } else {
                     card.border_color(p.border_strong).bg(p.surface)
@@ -1100,7 +1187,7 @@ impl ModelSettings {
                     .items_start()
                     .justify_between()
                     .gap_3()
-                    .child(model_summary(model, cx))
+                    .child(model_summary(model, cleanup_active, cx))
                     .child(div().flex_shrink_0().children(status)),
             )
             .children(download)
@@ -1109,6 +1196,14 @@ impl ModelSettings {
             })
             .when(model.experimental, |card| {
                 card.child(note(t(cx, "settings.modelExperimentalNote"), p.txt_hint))
+            })
+            .when(model.kind == ModelKind::Cleanup && !model.available, |card| {
+                let key = if backend::cleanup_os_supported() {
+                    "settings.cleanupEngineMissing"
+                } else {
+                    "settings.cleanupRequiresMacos"
+                };
+                card.child(note(t(cx, key), p.txt_hint))
             })
             .children(storage)
             .into_any_element()
@@ -1130,14 +1225,27 @@ impl Render for ModelSettings {
         let p = palette(cx);
         let focus_cancel_id = self.pending_focus_cancel.take();
         let focus_remove_id = self.pending_focus_remove.take();
+        let cleanup_active = self.cleanup_active(cx);
 
-        let models: Vec<_> = self
+        let transcription_models: Vec<_> = self
             .models
             .iter()
+            .filter(|model| model.kind == ModelKind::Transcription)
             .map(|model| {
                 let focus_cancel = focus_cancel_id.as_deref() == Some(model.id.as_str());
                 let focus_remove = focus_remove_id.as_deref() == Some(model.id.as_str());
-                self.render_model(model, focus_cancel, focus_remove, window, cx)
+                self.render_model(model, cleanup_active, focus_cancel, focus_remove, window, cx)
+            })
+            .collect();
+
+        let cleanup_models: Vec<_> = self
+            .models
+            .iter()
+            .filter(|model| model.kind == ModelKind::Cleanup)
+            .map(|model| {
+                let focus_cancel = focus_cancel_id.as_deref() == Some(model.id.as_str());
+                let focus_remove = focus_remove_id.as_deref() == Some(model.id.as_str());
+                self.render_model(model, cleanup_active, focus_cancel, focus_remove, window, cx)
             })
             .collect();
 
@@ -1206,8 +1314,41 @@ impl Render for ModelSettings {
             )
             // With no models the list is an empty block, whose margin
             // collapses into the next one's: it takes no gap of its own.
-            .when(!models.is_empty(), |section| {
-                section.child(div().flex().flex_col().gap_3().children(models))
+            .when(!transcription_models.is_empty(), |section| {
+                section.child(div().flex().flex_col().gap_3().children(transcription_models))
+            })
+            .when(!cleanup_models.is_empty(), |section| {
+                section.child(
+                    div()
+                        .pt_6()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .type_xs()
+                                        .text_color(p.txt_secondary)
+                                        .child(
+                                            text(t_upper(cx, "settings.textCleanup"))
+                                                .tracking_wider(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .type_xs()
+                                        .text_color(p.txt_hint)
+                                        .child(text(t(cx, "settings.textCleanupDescription"))),
+                                ),
+                        )
+                        .child(div().flex().flex_col().gap_3().children(cleanup_models)),
+                )
             })
             .children(removed.flatten())
             .children(error)

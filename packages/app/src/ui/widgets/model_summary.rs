@@ -4,13 +4,15 @@
 
 use gpui_kit::{App, Div, Hsla, ParentElement as _, SharedString, Styled as _, div, prelude::*};
 
-use crate::backend::ModelInfo;
+use crate::backend::{ModelInfo, ModelKind};
 use crate::ui::text::{TypeScale as _, text};
 use crate::ui::theme::palette;
 use crate::ui::{t, t_upper, upper};
 
-pub fn model_summary(model: &ModelInfo, cx: &App) -> Div {
+pub fn model_summary(model: &ModelInfo, cleanup_active: bool, cx: &App) -> Div {
     let p = palette(cx);
+    let show_whisper_only_note =
+        model.kind == ModelKind::Transcription && model.engine != "whisper" && !cleanup_active;
 
     let name = div()
         .flex()
@@ -48,9 +50,9 @@ pub fn model_summary(model: &ModelInfo, cx: &App) -> Div {
         .child(details(
             format!("{} · {}", model.size_label, model.languages).into(),
         ))
-        // Styles are prompts, which only Whisper takes.
-        .when(model.engine != "whisper", |summary| {
-            summary.child(details(t(cx, "settings.modelStylesWhisperOnly")))
+        // Styles need Whisper prompts unless local text cleanup is enabled.
+        .when(show_whisper_only_note, |summary| {
+            summary.child(details(t(cx, "settings.modelStylesWhisperOrCleanup")))
         })
 }
 
