@@ -200,3 +200,173 @@ pub fn transcribe(
         infer_ms: t0.elapsed().as_millis() as u64,
     })
 }
+
+/// Maximum chunk length for a single Qwen3-ASR pass. Longer single-pass audio
+/// degrades in the pinned CrispASR Qwen3 runtime (1.7B drops speech past 60s
+/// and 0.6B drifts at 180s), whereas <=30s chunks transcribe reliably.
+const QWEN3_MAX_CHUNK_SAMPLES: usize = 30 * 16_000;
+/// Lower bound of the quiet-pause search window when splitting long Qwen3 audio
+/// so cuts land between words rather than mid-syllable.
+const QWEN3_SPLIT_MIN_SAMPLES: usize = 22 * 16_000;
+/// Window size (100 ms) used to measure local speech energy near a chunk cut.
+const QWEN3_ENERGY_WINDOW: usize = 1_600;
+
+/// Splits `samples` into chunks of at most `QWEN3_MAX_CHUNK_SAMPLES`, choosing
+/// the quietest 100 ms pause in `[22s..30s]` whenever a recording exceeds 30s.
+fn split_qwen3_chunks(mut samples: &[f32]) -> Vec<&[f32]> {
+    let mut chunks = Vec::new();
+    while samples.len() > QWEN3_MAX_CHUNK_SAMPLES {
+        let search_start = QWEN3_SPLIT_MIN_SAMPLES;
+        let search_end = QWEN3_MAX_CHUNK_SAMPLES;
+        let mut best_cut = search_end;
+        let mut best_energy = f64::INFINITY;
+
+        let mut pos = search_start;
+        while pos + QWEN3_ENERGY_WINDOW <= search_end {
+            let energy: f64 = samples[pos..pos + QWEN3_ENERGY_WINDOW]
+                .iter()
+                .map(|&s| (s as f64) * (s as f64))
+                .sum();
+            if energy < best_energy {
+                best_energy = energy;
+                best_cut = pos + QWEN3_ENERGY_WINDOW / 2;
+            }
+            pos += QWEN3_ENERGY_WINDOW / 2;
+        }
+
+        chunks.push(&samples[..best_cut]);
+        samples = &samples[best_cut..];
+    }
+    if !samples.is_empty() {
+        chunks.push(samples);
+    }
+    chunks
+}
+
+/// Transcribes 16 kHz mono samples with a Qwen3-ASR GGUF via the warm
+/// `libcrispasr` worker when available, falling back to the `crispasr` CLI
+/// binary otherwise.
+pub fn transcribe_qwen3(
+    model_path: &Path,
+    audio_path: &Path,
+    samples: &[f32],
+    dictionary: Option<&str>,
+) -> Result<ParakeetOutput, String> {
+    if samples.is_empty() {
+        return Ok(ParakeetOutput {
+            text: String::new(),
+            warm: false,
+            load_ms: 0,
+            infer_ms: 0,
+        });
+    }
+
+    let threads = whisper::optimal_thread_count();
+    let mut parts = Vec::new();
+    let mut any_warm = false;
+    let mut total_load_ms = 0u64;
+    let mut total_infer_ms = 0u64;
+
+    for chunk in split_qwen3_chunks(samples) {
+        let out = transcribe_qwen3_chunk(model_path, audio_path, chunk, dictionary, threads)?;
+        any_warm |= out.warm;
+        total_load_ms += out.load_ms;
+        total_infer_ms += out.infer_ms;
+        let trimmed = out.text.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+
+    Ok(ParakeetOutput {
+        text: parts.join(" "),
+        warm: any_warm,
+        load_ms: total_load_ms,
+        infer_ms: total_infer_ms,
+    })
+}
+
+fn transcribe_qwen3_chunk(
+    model_path: &Path,
+    audio_path: &Path,
+    samples: &[f32],
+    dictionary: Option<&str>,
+    threads: i32,
+) -> Result<ParakeetOutput, String> {
+    match engine_worker::transcribe_qwen3(model_path, samples, dictionary, threads) {
+        Ok(Some(res)) => {
+            return Ok(ParakeetOutput {
+                text: res.text,
+                warm: res.warm,
+                load_ms: res.load_ms,
+                infer_ms: res.infer_ms,
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            log::warn!(target: "engine", "qwen3_worker_fallback error={err}");
+        }
+    }
+
+    // Fallback path: invoke the `crispasr` CLI subprocess directly.
+    // Disable external LID so CrispASR never tries to download a separate LID
+    // model or misclassify Russian speech, and pass the same sanitized system
+    // context as the warm worker via `--ask`.
+    let binary = resolve_binary().ok_or_else(missing_engine_error)?;
+    let wav_path = write_temp_wav_16k(audio_path, samples)?;
+    let t0 = std::time::Instant::now();
+
+    let mut command = Command::new(&binary);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .stdin(Stdio::null())
+        .arg("-m")
+        .arg(model_path)
+        .arg("--backend")
+        .arg("qwen3")
+        .arg("--lid-backend")
+        .arg("off")
+        .arg("-f")
+        .arg(&wav_path)
+        .arg("-t")
+        .arg(threads.to_string())
+        .arg("-n")
+        .arg("1024")
+        .arg("-nt")
+        .arg("-np");
+    let context = engine_worker::sanitize_qwen3_context(dictionary);
+    if !context.is_empty() {
+        command.arg("--ask").arg(context);
+    }
+    let result = command.output();
+
+    let _ = std::fs::remove_file(&wav_path);
+
+    let output = result.map_err(|e| {
+        format!(
+            "Failed to launch Qwen3-ASR engine ({}): {}. The 'crispasr' engine binary is required to run Qwen3-ASR models.",
+            binary.display(),
+            e
+        )
+    })?;
+
+    if !output.status.success() {
+        return Err(match output.status.code() {
+            Some(code) => format!("Qwen3-ASR engine failed with exit code {code}."),
+            None => "Qwen3-ASR engine terminated unexpectedly.".to_string(),
+        });
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(ParakeetOutput {
+        text,
+        warm: false,
+        load_ms: 0,
+        infer_ms: t0.elapsed().as_millis() as u64,
+    })
+}

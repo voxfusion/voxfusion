@@ -44,6 +44,7 @@ const MAX_HEADER_BYTES: usize = 1024 * 1024;
 enum WorkerEngine {
     Whisper,
     Parakeet,
+    Qwen3,
 }
 
 impl From<Engine> for WorkerEngine {
@@ -51,6 +52,7 @@ impl From<Engine> for WorkerEngine {
         match engine {
             Engine::Whisper => WorkerEngine::Whisper,
             Engine::Parakeet => WorkerEngine::Parakeet,
+            Engine::Qwen3 => WorkerEngine::Qwen3,
         }
     }
 }
@@ -65,6 +67,12 @@ enum WorkerRequest {
         threads: i32,
     },
     TranscribeParakeet {
+        model_path: String,
+        lib_path: String,
+        threads: i32,
+        hotwords: Option<String>,
+    },
+    TranscribeQwen3 {
         model_path: String,
         lib_path: String,
         threads: i32,
@@ -714,6 +722,43 @@ pub fn transcribe_parakeet(
     }))
 }
 
+/// Transcribes 16 kHz mono PCM via the warm `libcrispasr` Qwen3-ASR worker.
+/// Returns `Ok(None)` when `libcrispasr` is not available (caller falls back
+/// to the `crispasr` CLI binary).
+pub fn transcribe_qwen3(
+    model_path: &Path,
+    samples: &[f32],
+    dictionary: Option<&str>,
+    threads: i32,
+) -> Result<Option<WorkerInference>, String> {
+    if !can_spawn_self() {
+        return Ok(None);
+    }
+    let Some(lib_path) = parakeet::resolve_library() else {
+        return Ok(None);
+    };
+
+    let req = WorkerRequest::TranscribeQwen3 {
+        model_path: model_path.to_string_lossy().into_owned(),
+        lib_path: lib_path.to_string_lossy().into_owned(),
+        threads,
+        hotwords: dictionary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    let resp = send_request(WorkerEngine::Qwen3, model_path, &req, samples)?;
+    if !resp.ok {
+        return Err(resp.error);
+    }
+    Ok(Some(WorkerInference {
+        text: resp.text,
+        warm: resp.warm,
+        load_ms: resp.load_ms,
+        infer_ms: resp.infer_ms,
+    }))
+}
+
 /// Transcribes 16 kHz mono PCM via the warm Whisper worker.
 /// Returns `Ok(None)` inside test harnesses where spawning `current_exe()`
 /// cannot enter `app::run()` (caller runs in-process `whisper-rs`).
@@ -763,7 +808,7 @@ pub fn warm_model_async(active: models::ActiveModel, model_id: String) {
         return;
     };
     let engine = WorkerEngine::from(spec.engine);
-    let lib_path = if engine == WorkerEngine::Parakeet {
+    let lib_path = if matches!(engine, WorkerEngine::Parakeet | WorkerEngine::Qwen3) {
         let Some(lib) = parakeet::resolve_library() else {
             return;
         };
@@ -941,6 +986,11 @@ enum LoadedBackend {
         /// from a populated dictionary to an empty one must reopen the session.
         has_hotwords: bool,
     },
+    #[cfg(unix)]
+    Qwen3 {
+        model_path: String,
+        session: crisp_ffi::Qwen3Session,
+    },
     Whisper {
         model_path: String,
         /// Keeps the underlying `WhisperContext` alive for as long as `state`
@@ -975,6 +1025,19 @@ fn worker_main() {
                 threads,
                 hotwords,
             } => handle_parakeet(
+                &mut loaded,
+                &model_path,
+                &lib_path,
+                threads,
+                hotwords.as_deref(),
+                &pcm,
+            ),
+            WorkerRequest::TranscribeQwen3 {
+                model_path,
+                lib_path,
+                threads,
+                hotwords,
+            } => handle_qwen3(
                 &mut loaded,
                 &model_path,
                 &lib_path,
@@ -1047,6 +1110,41 @@ fn handle_warm(
             {
                 let _ = (loaded, model_path, lib_path, threads);
                 err_resp("Warm Parakeet session is not supported on this platform.".to_string())
+            }
+        }
+        WorkerEngine::Qwen3 => {
+            #[cfg(unix)]
+            {
+                let Some(lib_path) = lib_path else {
+                    return err_resp("Missing libcrispasr library path.".to_string());
+                };
+                let (warm, load_ms) = match ensure_qwen3(loaded, model_path, lib_path, threads) {
+                    Ok(stats) => stats,
+                    Err(e) => return err_resp(e),
+                };
+                let infer_ms = if !warm {
+                    let t0 = Instant::now();
+                    if let LoadedBackend::Qwen3 { session, .. } = loaded {
+                        let silence = vec![0.0f32; 3200];
+                        let _ = session.transcribe(&silence, None);
+                    }
+                    t0.elapsed().as_millis() as u64
+                } else {
+                    0
+                };
+                WorkerResponse {
+                    ok: true,
+                    text: String::new(),
+                    error: String::new(),
+                    warm,
+                    load_ms,
+                    infer_ms,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (loaded, model_path, lib_path, threads);
+                err_resp("Warm Qwen3-ASR session is not supported on this platform.".to_string())
             }
         }
         WorkerEngine::Whisper => {
@@ -1165,6 +1263,69 @@ fn handle_parakeet(
     }
 }
 
+#[cfg(unix)]
+fn ensure_qwen3(
+    loaded: &mut LoadedBackend,
+    model_path: &str,
+    lib_path: &str,
+    threads: i32,
+) -> Result<(bool, u64), String> {
+    if let LoadedBackend::Qwen3 {
+        model_path: current,
+        ..
+    } = loaded
+        && current == model_path
+    {
+        return Ok((true, 0));
+    }
+    *loaded = LoadedBackend::None;
+    let t0 = Instant::now();
+    let session = crisp_ffi::Qwen3Session::open(lib_path, model_path, threads)?;
+    let load_ms = t0.elapsed().as_millis() as u64;
+    *loaded = LoadedBackend::Qwen3 {
+        model_path: model_path.to_string(),
+        session,
+    };
+    Ok((false, load_ms))
+}
+
+fn handle_qwen3(
+    loaded: &mut LoadedBackend,
+    model_path: &str,
+    lib_path: &str,
+    threads: i32,
+    hotwords: Option<&str>,
+    pcm: &[f32],
+) -> WorkerResponse {
+    #[cfg(unix)]
+    {
+        let (warm, load_ms) = match ensure_qwen3(loaded, model_path, lib_path, threads) {
+            Ok(stats) => stats,
+            Err(e) => return err_resp(e),
+        };
+        let LoadedBackend::Qwen3 { session, .. } = loaded else {
+            return err_resp("Qwen3-ASR session not loaded.".to_string());
+        };
+        let t0 = Instant::now();
+        match session.transcribe(pcm, hotwords) {
+            Ok(text) => WorkerResponse {
+                ok: true,
+                text,
+                error: String::new(),
+                warm,
+                load_ms,
+                infer_ms: t0.elapsed().as_millis() as u64,
+            },
+            Err(e) => err_resp(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (loaded, model_path, lib_path, threads, hotwords, pcm);
+        err_resp("Warm Qwen3-ASR session is not supported on this platform.".to_string())
+    }
+}
+
 fn ensure_whisper(loaded: &mut LoadedBackend, model_path: &str) -> Result<(bool, u64), String> {
     if let LoadedBackend::Whisper {
         model_path: current,
@@ -1224,6 +1385,40 @@ fn err_resp(error: String) -> WorkerResponse {
         load_ms: 0,
         infer_ms: 0,
     }
+}
+
+/// Maximum sanitized context size (bytes) injected into Qwen3-ASR's system turn.
+const QWEN3_MAX_CONTEXT_BYTES: usize = 1024;
+
+/// Cleans user dictionary terms for Qwen3-ASR's system prompt: replaces angle
+/// brackets and control characters with spaces so cleanup can never synthesize
+/// a new `<|...|>` ChatML delimiter, and caps total length so user input cannot
+/// exhaust the KV cache.
+pub(super) fn sanitize_qwen3_context(hotwords: Option<&str>) -> String {
+    let Some(raw) = hotwords else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for term in raw.split(',') {
+        let cleaned = term.replace(['<', '>', '\r', '\n', '\0'], " ");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let added = if out.is_empty() {
+            trimmed.len()
+        } else {
+            2 + trimmed.len()
+        };
+        if out.len() + added > QWEN3_MAX_CONTEXT_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(trimmed);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,6 +1579,518 @@ mod crisp_ffi {
             unsafe {
                 (self.close)(self.session);
                 dlclose(self.handle);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Direct `qwen3_asr_*` FFI (warm Metal KV cache + official system-turn
+    // context biasing, avoiding `crispasr_session_set_hotwords`'s user-turn
+    // placement bug on multilingual Qwen3-ASR 1.7B).
+    // -----------------------------------------------------------------------
+
+    const QWEN3_KV_MAX_CTX: usize = 4096;
+    const QWEN3_MAX_NEW_TOKENS: usize = 1024;
+
+    unsafe extern "C" {
+        fn free(ptr: *mut c_void);
+    }
+
+    struct CAlloc<T>(*mut T);
+
+    impl<T> Drop for CAlloc<T> {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { free(self.0.cast()) };
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Qwen3ContextParams {
+        n_threads: c_int,
+        verbosity: c_int,
+        use_gpu: bool,
+        flash_attn: bool,
+    }
+
+    type FnQwenDefaultParams = unsafe extern "C" fn() -> Qwen3ContextParams;
+    type FnQwenInit = unsafe extern "C" fn(*const c_char, Qwen3ContextParams) -> *mut c_void;
+    type FnQwenFree = unsafe extern "C" fn(*mut c_void);
+    type FnQwenComputeMel =
+        unsafe extern "C" fn(*mut c_void, *const c_float, c_int, *mut c_int, *mut c_int) -> *mut c_float;
+    type FnQwenRunEncoder = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_float,
+        c_int,
+        c_int,
+        *mut c_int,
+        *mut c_int,
+    ) -> *mut c_float;
+    type FnQwenTokenize = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int) -> *mut i32;
+    type FnQwenEmbedTokens = unsafe extern "C" fn(*mut c_void, *const i32, c_int) -> *mut c_float;
+    type FnQwenKvInit = unsafe extern "C" fn(*mut c_void, c_int) -> bool;
+    type FnQwenKvReset = unsafe extern "C" fn(*mut c_void);
+    type FnQwenRunLlmKv = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_float,
+        c_int,
+        c_int,
+        *mut c_int,
+        *mut c_int,
+    ) -> *mut c_float;
+    type FnQwenTokenText = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
+
+    pub struct Qwen3Session {
+        handle: *mut c_void,
+        ctx: *mut c_void,
+        audio_pad_id: i32,
+        eos_id: i32,
+        eot_id: Option<i32>,
+        free_ctx: FnQwenFree,
+        compute_mel: FnQwenComputeMel,
+        run_encoder: FnQwenRunEncoder,
+        tokenize: FnQwenTokenize,
+        embed_tokens: FnQwenEmbedTokens,
+        kv_reset: FnQwenKvReset,
+        run_llm_kv: FnQwenRunLlmKv,
+        token_text: FnQwenTokenText,
+    }
+
+    impl Qwen3Session {
+        pub fn open(lib_path: &str, model_path: &str, threads: i32) -> Result<Self, String> {
+            let c_lib = CString::new(lib_path).map_err(|_| "invalid lib path".to_string())?;
+            let c_model = CString::new(model_path).map_err(|_| "invalid model path".to_string())?;
+
+            let handle = unsafe { dlopen(c_lib.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if handle.is_null() {
+                return Err(format!("dlopen({lib_path}) failed: {}", last_dlerror()));
+            }
+
+            let init = (|| -> Result<Self, String> {
+                let default_params: FnQwenDefaultParams =
+                    unsafe { load_sym(handle, c"qwen3_asr_context_default_params") }?;
+                let init_fn: FnQwenInit =
+                    unsafe { load_sym(handle, c"qwen3_asr_init_from_file") }?;
+                let free_ctx: FnQwenFree = unsafe { load_sym(handle, c"qwen3_asr_free") }?;
+                let compute_mel: FnQwenComputeMel =
+                    unsafe { load_sym(handle, c"qwen3_asr_compute_mel") }?;
+                let run_encoder: FnQwenRunEncoder =
+                    unsafe { load_sym(handle, c"qwen3_asr_run_encoder") }?;
+                let tokenize: FnQwenTokenize =
+                    unsafe { load_sym(handle, c"qwen3_asr_tokenize") }?;
+                let embed_tokens: FnQwenEmbedTokens =
+                    unsafe { load_sym(handle, c"qwen3_asr_embed_tokens") }?;
+                let kv_init: FnQwenKvInit = unsafe { load_sym(handle, c"qwen3_asr_kv_init") }?;
+                let kv_reset: FnQwenKvReset = unsafe { load_sym(handle, c"qwen3_asr_kv_reset") }?;
+                let run_llm_kv: FnQwenRunLlmKv =
+                    unsafe { load_sym(handle, c"qwen3_asr_run_llm_kv") }?;
+                let token_text: FnQwenTokenText =
+                    unsafe { load_sym(handle, c"qwen3_asr_token_text") }?;
+
+                let mut params = unsafe { default_params() };
+                params.n_threads = threads.max(1) as c_int;
+                params.verbosity = 0;
+                params.use_gpu = true;
+
+                let ctx = unsafe { init_fn(c_model.as_ptr(), params) };
+                if ctx.is_null() {
+                    return Err(format!("qwen3_asr_init_from_file failed for {model_path}"));
+                }
+
+                let setup = (|| -> Result<(i32, i32, Option<i32>), String> {
+                    if !unsafe { kv_init(ctx, QWEN3_KV_MAX_CTX as c_int) } {
+                        return Err("qwen3_asr_kv_init failed".to_string());
+                    }
+                    let audio_pad_id = lookup_single_token(tokenize, ctx, c"<|audio_pad|>")?;
+                    let eos_id = lookup_single_token(tokenize, ctx, c"<|im_end|>")?;
+                    let eot_id = lookup_single_token(tokenize, ctx, c"<|endoftext|>").ok();
+                    Ok((audio_pad_id, eos_id, eot_id))
+                })();
+
+                let (audio_pad_id, eos_id, eot_id) = match setup {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        unsafe { free_ctx(ctx) };
+                        return Err(err);
+                    }
+                };
+
+                Ok(Self {
+                    handle,
+                    ctx,
+                    audio_pad_id,
+                    eos_id,
+                    eot_id,
+                    free_ctx,
+                    compute_mel,
+                    run_encoder,
+                    tokenize,
+                    embed_tokens,
+                    kv_reset,
+                    run_llm_kv,
+                    token_text,
+                })
+            })();
+
+            if init.is_err() {
+                unsafe {
+                    dlclose(handle);
+                }
+            }
+            init
+        }
+
+        pub fn transcribe(&mut self, pcm: &[f32], hotwords: Option<&str>) -> Result<String, String> {
+            let n_samples =
+                c_int::try_from(pcm.len()).map_err(|_| "Audio clip is too long.".to_string())?;
+            if n_samples <= 0 {
+                return Ok(String::new());
+            }
+
+            let mut n_mels: c_int = 0;
+            let mut t_mel: c_int = 0;
+            let mel = CAlloc(unsafe {
+                (self.compute_mel)(
+                    self.ctx,
+                    pcm.as_ptr(),
+                    n_samples,
+                    &mut n_mels,
+                    &mut t_mel,
+                )
+            });
+            if mel.0.is_null() || n_mels <= 0 || t_mel <= 0 {
+                return Err("Qwen3-ASR mel computation failed.".to_string());
+            }
+
+            let mut n_enc: c_int = 0;
+            let mut pdim: c_int = 0;
+            let audio_embeds = CAlloc(unsafe {
+                (self.run_encoder)(self.ctx, mel.0, n_mels, t_mel, &mut n_enc, &mut pdim)
+            });
+            drop(mel);
+            if audio_embeds.0.is_null() || n_enc <= 0 || pdim <= 0 {
+                return Err("Qwen3-ASR audio encoder failed.".to_string());
+            }
+            let n_enc_usize = n_enc as usize;
+            let pdim_usize = pdim as usize;
+
+            // Official Qwen3-ASR ChatML prompt: put clean comma-separated
+            // dictionary context directly in the system turn.
+            let sys_context = super::sanitize_qwen3_context(hotwords);
+            let (tokens, degenerated) = self.decode_with_context(
+                audio_embeds.0,
+                n_enc_usize,
+                pdim_usize,
+                &sys_context,
+            )?;
+
+            if !sys_context.is_empty() {
+                // Retry once without dictionary context (reusing `audio_embeds`)
+                // if context biasing triggered a runaway repetition loop or an
+                // empty early-EOS decode on this chunk.
+                let text = if degenerated {
+                    None
+                } else {
+                    let decoded = self.decode_tokens(&tokens);
+                    (!decoded.is_empty()).then_some(decoded)
+                };
+                if let Some(decoded) = text {
+                    return Ok(decoded);
+                }
+
+                let (retry_tokens, retry_degenerated) =
+                    self.decode_with_context(audio_embeds.0, n_enc_usize, pdim_usize, "")?;
+                let slice = if retry_degenerated {
+                    trim_trailing_repetition(&retry_tokens)
+                } else {
+                    &retry_tokens
+                };
+                return Ok(self.decode_tokens(slice));
+            }
+
+            let slice = if degenerated {
+                trim_trailing_repetition(&tokens)
+            } else {
+                &tokens
+            };
+            Ok(self.decode_tokens(slice))
+        }
+
+        /// Runs LLM prefill and greedy KV-cached decoding against precomputed
+        /// encoder frames. Returns `(tokens, degenerated)` where `degenerated`
+        /// is `true` if a runaway repetition loop was detected or decoding hit
+        /// `max_new` without reaching an end token.
+        fn decode_with_context(
+            &mut self,
+            audio_embeds: *const c_float,
+            n_enc_usize: usize,
+            pdim_usize: usize,
+            sys_context: &str,
+        ) -> Result<(Vec<i32>, bool), String> {
+            let mut prompt = String::with_capacity(sys_context.len() + n_enc_usize * 13 + 96);
+            prompt.push_str("<|im_start|>system\n");
+            prompt.push_str(sys_context);
+            prompt.push_str("<|im_end|>\n<|im_start|>user\n<|audio_start|>");
+            for _ in 0..n_enc_usize {
+                prompt.push_str("<|audio_pad|>");
+            }
+            prompt.push_str("<|audio_end|><|im_end|>\n<|im_start|>assistant\n");
+
+            let c_prompt =
+                CString::new(prompt).map_err(|_| "Invalid Qwen3-ASR prompt.".to_string())?;
+            let mut n_prompt: c_int = 0;
+            let raw_ids =
+                CAlloc(unsafe { (self.tokenize)(self.ctx, c_prompt.as_ptr(), &mut n_prompt) });
+            if raw_ids.0.is_null() || n_prompt <= 0 {
+                return Err("Qwen3-ASR prompt tokenization failed.".to_string());
+            }
+            let ids = unsafe { std::slice::from_raw_parts(raw_ids.0, n_prompt as usize) }.to_vec();
+            drop(raw_ids);
+
+            if ids.len() + 2 > QWEN3_KV_MAX_CTX {
+                return Err("Audio clip exceeds Qwen3-ASR context window.".to_string());
+            }
+
+            let text_embeds =
+                CAlloc(unsafe { (self.embed_tokens)(self.ctx, ids.as_ptr(), ids.len() as c_int) });
+            if text_embeds.0.is_null() {
+                return Err("Qwen3-ASR token embedding failed.".to_string());
+            }
+
+            // Splice audio encoder frames into the `<|audio_pad|>` positions.
+            let mut spliced = 0usize;
+            for (i, &tid) in ids.iter().enumerate() {
+                if tid == self.audio_pad_id && spliced < n_enc_usize {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            audio_embeds.add(spliced * pdim_usize),
+                            text_embeds.0.add(i * pdim_usize),
+                            pdim_usize,
+                        );
+                    }
+                    spliced += 1;
+                }
+            }
+            if spliced != n_enc_usize {
+                return Err("Qwen3-ASR audio pad splice count mismatch.".to_string());
+            }
+
+            unsafe { (self.kv_reset)(self.ctx) };
+            let mut n_t: c_int = 0;
+            let mut vocab: c_int = 0;
+            let prefill_logits = CAlloc(unsafe {
+                (self.run_llm_kv)(
+                    self.ctx,
+                    text_embeds.0,
+                    ids.len() as c_int,
+                    0,
+                    &mut n_t,
+                    &mut vocab,
+                )
+            });
+            drop(text_embeds);
+            if prefill_logits.0.is_null() || n_t <= 0 || vocab <= 0 {
+                return Err("Qwen3-ASR LLM prefill failed.".to_string());
+            }
+
+            let vocab_usize = vocab as usize;
+            let last_row = unsafe {
+                std::slice::from_raw_parts(
+                    prefill_logits.0.add((n_t as usize - 1) * vocab_usize),
+                    vocab_usize,
+                )
+            };
+            let mut next_tok = argmax_f32(last_row);
+            drop(prefill_logits);
+
+            let max_new = (QWEN3_KV_MAX_CTX - ids.len()).min(QWEN3_MAX_NEW_TOKENS);
+            let mut generated = Vec::with_capacity(max_new.min(256));
+            let mut n_past = ids.len() as c_int;
+            let mut degenerated = false;
+
+            while next_tok != self.eos_id
+                && Some(next_tok) != self.eot_id
+                && generated.len() < max_new
+            {
+                generated.push(next_tok);
+                if detect_repetition_loop(&generated).is_some() {
+                    degenerated = true;
+                    break;
+                }
+                if generated.len() >= max_new || (n_past as usize) + 1 >= QWEN3_KV_MAX_CTX {
+                    degenerated = true;
+                    break;
+                }
+
+                let one = [next_tok];
+                let tok_emb = CAlloc(unsafe { (self.embed_tokens)(self.ctx, one.as_ptr(), 1) });
+                if tok_emb.0.is_null() {
+                    return Err("Qwen3-ASR step embedding failed.".to_string());
+                }
+                let mut step_nt: c_int = 0;
+                let mut step_vocab: c_int = 0;
+                let step_logits = CAlloc(unsafe {
+                    (self.run_llm_kv)(
+                        self.ctx,
+                        tok_emb.0,
+                        1,
+                        n_past,
+                        &mut step_nt,
+                        &mut step_vocab,
+                    )
+                });
+                drop(tok_emb);
+                if step_logits.0.is_null() || step_nt <= 0 || step_vocab <= 0 {
+                    return Err("Qwen3-ASR decode step failed.".to_string());
+                }
+                let row = unsafe {
+                    std::slice::from_raw_parts(step_logits.0, step_vocab as usize)
+                };
+                next_tok = argmax_f32(row);
+                drop(step_logits);
+                n_past += 1;
+            }
+
+            Ok((generated, degenerated))
+        }
+
+        fn decode_tokens(&self, tokens: &[i32]) -> String {
+            let raw_pieces: Vec<String> = tokens
+                .iter()
+                .filter_map(|&id| {
+                    let ptr = unsafe { (self.token_text)(self.ctx, id as c_int) };
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+                    (!s.is_empty()).then(|| s.into_owned())
+                })
+                .collect();
+
+            // Qwen3-ASR emits `language <Name><asr_text><transcript>`. Skip the
+            // metadata prefix only when `<asr_text>` is present, preserving
+            // the entire output otherwise (matching Qwen's official parser).
+            let start = raw_pieces
+                .iter()
+                .position(|p| p == "<asr_text>")
+                .map_or(0, |pos| pos + 1);
+
+            let mut bytes = Vec::with_capacity(raw_pieces.len() * 4);
+            for raw in &raw_pieces[start..] {
+                if (raw.starts_with("<|") && raw.ends_with("|>"))
+                    || (raw.starts_with('<') && raw.ends_with('>') && raw.len() >= 2)
+                    || raw.starts_with("[PAD")
+                {
+                    continue;
+                }
+                gpt2_byte_decode_into(raw, &mut bytes);
+            }
+            String::from_utf8_lossy(&bytes).trim().to_string()
+        }
+    }
+
+    impl Drop for Qwen3Session {
+        fn drop(&mut self) {
+            unsafe {
+                (self.free_ctx)(self.ctx);
+                dlclose(self.handle);
+            }
+        }
+    }
+
+    fn lookup_single_token(
+        tokenize: FnQwenTokenize,
+        ctx: *mut c_void,
+        literal: &CStr,
+    ) -> Result<i32, String> {
+        let mut count: c_int = 0;
+        let ptr = CAlloc(unsafe { tokenize(ctx, literal.as_ptr(), &mut count) });
+        if ptr.0.is_null() || count < 1 {
+            return Err(format!(
+                "Failed to resolve Qwen3 special token {}",
+                literal.to_string_lossy()
+            ));
+        }
+        Ok(unsafe { *ptr.0 })
+    }
+
+    fn argmax_f32(slice: &[f32]) -> i32 {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &val) in slice.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_idx = i;
+            }
+        }
+        best_idx as i32
+    }
+
+    /// Detects a runaway token repetition cycle at the tail of `tokens`,
+    /// requiring both a minimum repeat count and at least 32 consecutive
+    /// repeated tokens (bounded lookahead) so natural emphatic repetition
+    /// like "no, no, no, no, no, wait until tomorrow" never trips the guard.
+    fn detect_repetition_loop(tokens: &[i32]) -> Option<(usize, usize)> {
+        const MIN_LOOP_TOKENS: usize = 32;
+        let len = tokens.len();
+        for period in 1..=48 {
+            let min_repeats = if period <= 16 {
+                6usize.max(MIN_LOOP_TOKENS.div_ceil(period))
+            } else {
+                4
+            };
+            let span = period * min_repeats;
+            if len < span {
+                continue;
+            }
+            if tokens[len - span..len - period] == tokens[len - span + period..len] {
+                return Some((period, min_repeats));
+            }
+        }
+        None
+    }
+
+    /// Strips extra trailing copies of a detected repetition cycle so a
+    /// degenerate decode cannot flood the user's cursor with repeated text.
+    fn trim_trailing_repetition(mut tokens: &[i32]) -> &[i32] {
+        while let Some((period, repeats)) = detect_repetition_loop(tokens) {
+            let trim = period * (repeats - 1);
+            tokens = &tokens[..tokens.len().saturating_sub(trim)];
+        }
+        tokens
+    }
+
+    /// Standard GPT-2 byte-level BPE unicode-to-byte decoding table.
+    fn gpt2_byte_decode_into(piece: &str, out: &mut Vec<u8>) {
+        static TABLE: std::sync::LazyLock<std::collections::HashMap<char, u8>> =
+            std::sync::LazyLock::new(|| {
+                let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32)
+                    .chain(0xA1u32..=0xACu32)
+                    .chain(0xAEu32..=0xFFu32)
+                    .collect();
+                let mut cs = bs.clone();
+                let mut extra = 0u32;
+                for b in 0u32..=255u32 {
+                    if !bs.contains(&b) {
+                        bs.push(b);
+                        cs.push(256 + extra);
+                        extra += 1;
+                    }
+                }
+                bs.into_iter()
+                    .zip(cs)
+                    .filter_map(|(b, c)| char::from_u32(c).map(|ch| (ch, b as u8)))
+                    .collect()
+            });
+
+        let mut utf8_buf = [0u8; 4];
+        for ch in piece.chars() {
+            if let Some(&byte) = TABLE.get(&ch) {
+                out.push(byte);
+            } else {
+                out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
             }
         }
     }

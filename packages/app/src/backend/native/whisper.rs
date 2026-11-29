@@ -386,18 +386,40 @@ pub fn transcribe_audio(
         });
     }
 
-    let (style_key, dictionary) = {
+    let (style_key, default_dict, app_dict, site_dict) = {
         let conn = db_state.conn.lock().map_err(|e| e.to_string())?;
         let style_key = apps::resolve_style_key(&conn, bundle_id, domain, Some(fallback_style));
-        (style_key, resolve_dictionary(&conn, bundle_id, domain))
+        let (default_dict, app_dict, site_dict) = resolve_dictionary_parts(&conn, bundle_id, domain);
+        (style_key, default_dict, app_dict, site_dict)
     };
 
     let (text, warm, load_ms, infer_ms) = match model.engine {
         models::Engine::Parakeet => {
+            let dictionary = merge_dictionaries(
+                default_dict.as_deref(),
+                app_dict.as_deref(),
+                site_dict.as_deref(),
+            );
             let out = parakeet::transcribe(&model_path, audio_path, &audio_data, dictionary.as_deref())?;
             (out.text, out.warm, out.load_ms, out.infer_ms)
         }
+        models::Engine::Qwen3 => {
+            // Prioritize matching site and app entries ahead of global entries
+            // so the Qwen3 prompt budget never drops context-specific words.
+            let dictionary = merge_dictionaries(
+                site_dict.as_deref(),
+                app_dict.as_deref(),
+                default_dict.as_deref(),
+            );
+            let out = parakeet::transcribe_qwen3(&model_path, audio_path, &audio_data, dictionary.as_deref())?;
+            (out.text, out.warm, out.load_ms, out.infer_ms)
+        }
         models::Engine::Whisper => {
+            let dictionary = merge_dictionaries(
+                default_dict.as_deref(),
+                app_dict.as_deref(),
+                site_dict.as_deref(),
+            );
             transcribe_whisper(&model_path, &audio_data, &style_key, dictionary.as_deref())?
         }
     };
@@ -424,11 +446,11 @@ pub fn transcribe_audio(
     })
 }
 
-fn resolve_dictionary(
+fn resolve_dictionary_parts(
     conn: &rusqlite::Connection,
     bundle_id: Option<&str>,
     domain: Option<&str>,
-) -> Option<String> {
+) -> (Option<String>, Option<String>, Option<String>) {
     let default_dict = fetch_dictionary_words(conn);
     let app_dict = bundle_id
         .filter(|s| !s.is_empty())
@@ -436,6 +458,16 @@ fn resolve_dictionary(
     let site_dict = domain
         .filter(|s| !s.is_empty())
         .and_then(|site| sites::fetch_site_dictionary_words(conn, site));
+    (default_dict, app_dict, site_dict)
+}
+
+#[cfg(test)]
+fn resolve_dictionary(
+    conn: &rusqlite::Connection,
+    bundle_id: Option<&str>,
+    domain: Option<&str>,
+) -> Option<String> {
+    let (default_dict, app_dict, site_dict) = resolve_dictionary_parts(conn, bundle_id, domain);
     merge_dictionaries(
         default_dict.as_deref(),
         app_dict.as_deref(),

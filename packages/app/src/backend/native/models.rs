@@ -17,6 +17,7 @@ use crate::backend::{
 pub enum Engine {
     Whisper,
     Parakeet,
+    Qwen3,
 }
 
 impl Engine {
@@ -24,15 +25,16 @@ impl Engine {
         match self {
             Engine::Whisper => "whisper",
             Engine::Parakeet => "parakeet",
+            Engine::Qwen3 => "qwen3",
         }
     }
 
     /// Whether this build can run the engine: Whisper is compiled in, while
-    /// Parakeet's engine is a binary that release builds bundle.
+    /// Parakeet and Qwen3-ASR run through the bundled `crispasr` engine.
     pub fn is_available(self) -> bool {
         match self {
             Engine::Whisper => true,
-            Engine::Parakeet => super::parakeet::engine_available(),
+            Engine::Parakeet | Engine::Qwen3 => super::parakeet::engine_available(),
         }
     }
 }
@@ -144,6 +146,34 @@ const MODELS: &[ModelSpec] = &[
         sha256: Some("c0986aa678b2af5269ce2c852cf3ed9bb69e016e932fc8b0451a71a5995610a8"),
         size_label: "~541 MB",
         languages: "25 European languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "qwen3-asr-1.7b",
+        name: "Qwen3-ASR 1.7B",
+        engine: Engine::Qwen3,
+        filename: "qwen3-asr-1.7b-q4_k.gguf",
+        // Alibaba's Qwen3-ASR-1.7B quantized to Q4_K with the audio encoder kept
+        // at Q8_0 (2026-07 rebake), run through the bundled crispasr engine.
+        url: "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/674df5d44b50a63e7102a18895ed20e3f91de301/qwen3-asr-1.7b-q4_k.gguf",
+        expected_size: Some(1_490_915_200),
+        sha256: Some("ec197cef7ccc589fdcae1becc3f4a3de119d0a41e790b898b519b1a048dad8d4"),
+        size_label: "~1.49 GB",
+        languages: "30 languages",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "qwen3-asr-0.6b",
+        name: "Qwen3-ASR 0.6B",
+        engine: Engine::Qwen3,
+        filename: "qwen3-asr-0.6b-q4_k.gguf",
+        url: "https://huggingface.co/cstr/qwen3-asr-0.6b-GGUF/resolve/58bd3202f835f46b24b17142cb503b0860c737a5/qwen3-asr-0.6b-q4_k.gguf",
+        expected_size: Some(631_026_336),
+        sha256: Some("f63771c02dfa486d9399d41ab6ab8cd2d8ca24e077cd32130ea1f67f4fd8dade"),
+        size_label: "~631 MB",
+        languages: "30 languages",
         experimental: false,
         recommended: false,
     },
@@ -743,11 +773,11 @@ pub fn set_active_model(active: &ActiveModel, model_id: &str) -> Result<(), Stri
             model.name
         ));
     }
-    // A Parakeet model is only usable when the crispasr engine is present
-    // (bundled in release builds); fail here rather than on every transcription.
+    // Parakeet and Qwen3 models require the crispasr engine (bundled in release
+    // builds); fail here rather than on every transcription.
     if !model.engine.is_available() {
         return Err(format!(
-            "{} cannot be activated: the crispasr engine that runs Parakeet models is missing from this build. Reinstall VoxFusion, or run packages/app/scripts/build-parakeet-engine.sh in development.",
+            "{} cannot be activated: the crispasr engine required to run it is missing from this build. Reinstall VoxFusion, or run packages/app/scripts/build-parakeet-engine.sh in development.",
             model.name
         ));
     }
