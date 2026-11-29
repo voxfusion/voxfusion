@@ -442,18 +442,39 @@ function initHeroBackground(): void {
 	if (!host) return;
 
 	let teardown: (() => void) | null = null;
-	mountVgpuHero(canvas, host).then((cleanup) => {
-		teardown = cleanup;
-	});
+	let mountToken = 0;
+	let pendingMount: Promise<void> = Promise.resolve();
 
-	window.addEventListener(
-		"pagehide",
-		() => {
-			teardown?.();
-			teardown = null;
-		},
-		{ once: true }
-	);
+	const unmount = () => {
+		mountToken += 1;
+		teardown?.();
+		teardown = null;
+	};
+
+	const mount = () => {
+		unmount();
+		const token = mountToken;
+		pendingMount = pendingMount
+			.then(async () => {
+				if (token !== mountToken) return;
+				const cleanup = await mountVgpuHero(canvas, host);
+				if (token !== mountToken) {
+					cleanup();
+					return;
+				}
+				teardown = cleanup;
+			})
+			.catch(() => {});
+	};
+
+	mount();
+
+	window.addEventListener("pagehide", unmount);
+	window.addEventListener("pageshow", (event) => {
+		if (event.persisted) {
+			mount();
+		}
+	});
 }
 
 initHeroBackground();
