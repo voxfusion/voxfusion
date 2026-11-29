@@ -9,257 +9,343 @@ const { lang = defaultLang } = Astro.props;
 const t = useTranslations(lang);
 
 const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download";
+
+const builds = [
+	{
+		id: "macos-arm64",
+		os: "macos",
+		title: t("downloads.macos.latest"),
+		spec: t("downloads.macos.latest.description"),
+		href: `${baseUrl}/VoxFusion-latest.dmg`,
+		ariaLabel: "Download VoxFusion for macOS Apple Silicon, DMG",
+		event: "download_dmg",
+		variant: "apple_silicon",
+		primary: true,
+	},
+	{
+		id: "macos-x64",
+		os: "macos",
+		title: t("downloads.macos.intel"),
+		spec: t("downloads.macos.intel.description"),
+		href: `${baseUrl}/VoxFusion-latest-intel.dmg`,
+		ariaLabel: "Download VoxFusion for macOS Intel, DMG",
+		event: "download_dmg",
+		variant: "intel",
+		primary: false,
+	},
+	{
+		id: "windows-installer",
+		os: "windows",
+		title: t("downloads.windows.installer"),
+		spec: t("downloads.windows.installer.description"),
+		href: `${baseUrl}/VoxFusion-latest-windows-x64-setup.exe`,
+		ariaLabel: "Download VoxFusion installer for Windows x64, EXE",
+		event: "download_exe",
+		variant: "windows_x64_installer",
+		primary: false,
+	},
+	{
+		id: "windows-portable",
+		os: "windows",
+		title: t("downloads.windows.portable"),
+		spec: t("downloads.windows.portable.description"),
+		href: `${baseUrl}/VoxFusion-latest-windows-x64.zip`,
+		ariaLabel: "Download VoxFusion portable archive for Windows x64, ZIP",
+		event: "download_zip",
+		variant: "windows_x64_portable",
+		primary: false,
+	},
+] as const;
 ---
 
 <main class="downloads">
 	<div class="downloads-container">
-		<h1 class="sr-only">{t("downloads.title")}</h1>
+		<h1 class="downloads-title">{t("downloads.title")}</h1>
 
-		<div class="platform-section">
-			<div class="platform-header">
-				<svg class="platform-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-					<path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.8-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"/>
-				</svg>
-				<h2 class="platform-name">{t("downloads.macos.title")}</h2>
-			</div>
+		<div class="download-list" data-download-list>
+			{builds.map((build) => (
+				<a
+					href={build.href}
+					class="download-row"
+					data-build={build.id}
+					data-os={build.os}
+					data-primary={build.primary ? "true" : "false"}
+					aria-label={build.ariaLabel}
+					data-umami-event={build.event}
+					data-umami-event-variant={build.variant}
+				>
+					<span class="row-icon" aria-hidden="true">
+						{build.os === "macos" ? (
+							<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+								<path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.8-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z" />
+							</svg>
+						) : (
+							<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+								<path d="M3 5.55 10.65 4.5v7.05H3V5.55zm0 12.9 7.65 1.05v-7.05H3v6zm8.55 1.17L21 21v-8.55h-9.45v7.17zm0-15.24v7.17H21V3l-9.45 1.38z" />
+							</svg>
+						)}
+					</span>
 
-			<div class="download-grid">
-				<div class="download-card">
-					<div class="card-content">
-						<h3 class="card-title">{t("downloads.macos.latest")}</h3>
-						<p class="card-description">{t("downloads.macos.latest.description")}</p>
-					</div>
-					<a href={`${baseUrl}/VoxFusion-latest.dmg`} class="download-btn" aria-label="Download VoxFusion for Apple Silicon, DMG" data-umami-event="download_dmg" data-umami-event-variant="apple_silicon">
-						<span class="btn-icon" aria-hidden="true">↓</span>
-						<span>.dmg</span>
-					</a>
-				</div>
+					<span class="row-copy">
+						<span class="row-title">{build.title}</span>
+						<span class="row-spec">{build.spec}</span>
+					</span>
 
-				<div class="download-card">
-					<div class="card-content">
-						<h3 class="card-title">{t("downloads.macos.intel")}</h3>
-						<p class="card-description">{t("downloads.macos.intel.description")}</p>
-					</div>
-					<a href={`${baseUrl}/VoxFusion-latest-intel.dmg`} class="download-btn secondary" aria-label="Download VoxFusion for Intel, DMG" data-umami-event="download_dmg" data-umami-event-variant="intel">
-						<span class="btn-icon" aria-hidden="true">↓</span>
-						<span>.dmg</span>
-					</a>
-				</div>
-			</div>
-			<p class="downloads-hint"><span aria-hidden="true">[i]</span> {t("downloads.hint")}</p>
-		</div>
-
-		<div class="platform-section">
-			<div class="platform-header">
-				<svg class="platform-icon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-					<path d="M3 5.55 10.65 4.5v7.05H3V5.55zm0 12.9 7.65 1.05v-7.05H3v6zm8.55 1.17L21 21v-8.55h-9.45v7.17zm0-15.24v7.17H21V3l-9.45 1.38z"/>
-				</svg>
-				<h2 class="platform-name">{t("downloads.windows.title")}</h2>
-			</div>
-
-			<div class="download-grid">
-				<div class="download-card">
-					<div class="card-content">
-						<h3 class="card-title">{t("downloads.windows.installer")}</h3>
-						<p class="card-description">{t("downloads.windows.installer.description")}</p>
-					</div>
-					<a href={`${baseUrl}/VoxFusion-latest-windows-x64-setup.exe`} class="download-btn" aria-label="Download VoxFusion installer for Windows x64, EXE" data-umami-event="download_exe" data-umami-event-variant="windows_x64_installer">
-						<span class="btn-icon" aria-hidden="true">↓</span>
-						<span>.exe</span>
-					</a>
-				</div>
-
-				<div class="download-card">
-					<div class="card-content">
-						<h3 class="card-title">{t("downloads.windows.portable")}</h3>
-						<p class="card-description">{t("downloads.windows.portable.description")}</p>
-					</div>
-					<a href={`${baseUrl}/VoxFusion-latest-windows-x64.zip`} class="download-btn secondary" aria-label="Download VoxFusion portable archive for Windows x64, ZIP" data-umami-event="download_zip" data-umami-event-variant="windows_x64_portable">
-						<span class="btn-icon" aria-hidden="true">↓</span>
-						<span>.zip</span>
-					</a>
-				</div>
-			</div>
-			<p class="downloads-hint"><span aria-hidden="true">[i]</span> {t("downloads.windows.hint")}</p>
+					<span class="row-arrow" aria-hidden="true">
+						<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+							<line x1="5" y1="12" x2="19" y2="12" />
+							<polyline points="12 5 19 12 12 19" />
+						</svg>
+					</span>
+				</a>
+			))}
 		</div>
 	</div>
 </main>
 
+<script is:inline>
+	(() => {
+		const list = document.querySelector("[data-download-list]");
+		if (!list) return;
+
+		const rows = Array.from(list.querySelectorAll("[data-build]"));
+		const byId = new Map(rows.map((el) => [el.dataset.build, el]));
+
+		const applyOrder = (order) => {
+			order.forEach((id, idx) => {
+				const el = byId.get(id);
+				if (!el) return;
+				el.dataset.primary = idx === 0 ? "true" : "false";
+				list.appendChild(el);
+			});
+		};
+
+		const uaData = navigator.userAgentData;
+		const platform = (uaData && uaData.platform) || navigator.platform || "";
+		const ua = navigator.userAgent || "";
+		const isWindows = /win/i.test(platform) || /windows/i.test(ua);
+		const isMac = /mac/i.test(platform) || /macintosh|mac os x/i.test(ua);
+
+		if (isWindows) {
+			applyOrder(["windows-installer", "windows-portable", "macos-arm64", "macos-x64"]);
+			return;
+		}
+
+		if (isMac && uaData && typeof uaData.getHighEntropyValues === "function") {
+			uaData
+				.getHighEntropyValues(["architecture"])
+				.then((values) => {
+					if (values && values.architecture === "x86") {
+						applyOrder(["macos-x64", "macos-arm64", "windows-installer", "windows-portable"]);
+					}
+				})
+				.catch(() => {});
+		}
+	})();
+</script>
+
 <style>
 	.downloads {
-		padding: 136px 40px 128px;
-		min-height: 82vh;
+		min-height: calc(100vh - 130px);
+		min-height: calc(100dvh - 130px);
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		padding: 132px 24px 104px;
 		position: relative;
 		z-index: 1;
 	}
 
 	.downloads-container {
-		max-width: 900px;
+		width: 100%;
+		max-width: 576px;
 		margin: 0 auto;
-	}
-
-	.platform-section {
-		margin-bottom: 64px;
-	}
-
-	.platform-section:last-child {
-		margin-bottom: 0;
-	}
-
-	.platform-header {
-		display: flex;
-		align-items: center;
-		gap: 12px;
-		margin-bottom: 24px;
-		padding-bottom: 14px;
-		border-bottom: 1px solid #222;
-	}
-
-	.platform-icon {
-		color: #ff4d19;
-	}
-
-	.platform-name {
-		font-size: 13px;
-		font-weight: 600;
-		text-transform: uppercase;
-		letter-spacing: 0.14em;
-		color: #e6e6e6;
-		font-family: var(--font-mono);
-	}
-
-	.download-grid {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 20px;
-	}
-
-	.downloads-hint {
-		display: flex;
-		gap: 12px;
-		margin-top: 20px;
-		font-size: 12px;
-		color: var(--text-3);
-		line-height: 1.8;
-	}
-
-	.downloads-hint span {
-		color: #ff4d19;
-		flex-shrink: 0;
-	}
-
-	.download-card {
-		background: #0f0f0f;
-		padding: 28px 32px;
-		border: 1px solid #262626;
 		display: flex;
 		flex-direction: column;
-		gap: 20px;
-		transition: border-color 0.2s;
+		align-items: center;
 	}
 
-	.download-card:hover {
-		border-color: #3a3a3a;
+	.downloads-title {
+		font-size: clamp(26px, 4.4vw, 35px);
+		font-weight: 600;
+		letter-spacing: -0.04em;
+		line-height: 1.15;
+		color: #f2f2f2;
+		text-align: center;
+		margin-bottom: 32px;
+		font-family: var(--font-mono);
 	}
 
-	.card-content {
-		flex: 1;
+	.download-list {
+		width: 100%;
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
 	}
 
-	.card-title {
-		font-size: 20px;
-		font-weight: 500;
-		margin-bottom: 8px;
+	.download-row {
+		width: 100%;
+		display: flex;
+		align-items: center;
+		gap: 16px;
+		padding: 16px 20px;
+		border-radius: 14px;
+		background: #111111;
+		border: 1px solid #222222;
 		color: #efefef;
-		font-family: var(--font-mono);
+		text-decoration: none;
+		transition:
+			background 0.18s var(--ease-out),
+			border-color 0.18s var(--ease-out),
+			transform 0.14s var(--ease-out);
 	}
 
-	.card-description {
-		font-size: 13px;
-		color: var(--text-2);
-		line-height: 1.7;
-		font-family: var(--font-mono);
+	.download-row:hover {
+		background: #161616;
+		border-color: #383838;
+		transform: translateY(-1px);
 	}
 
-	.download-btn {
+	.download-row:active {
+		transform: translateY(0);
+	}
+
+	.download-row:focus-visible {
+		outline: 2px solid #ff7045;
+		outline-offset: 3px;
+	}
+
+	.row-icon {
+		width: 44px;
+		height: 44px;
+		border-radius: 10px;
+		background: #191919;
+		border: 1px solid #262626;
+		color: #e2e2e2;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 10px;
-		padding: 14px 24px;
-		background: #0a0a0a;
-		color: #ff4d19;
-		border: 1px solid #ff4d19;
-		box-shadow: 4px 4px 0 #7a2409;
-		font-size: 13px;
-		text-transform: uppercase;
-		letter-spacing: 0.1em;
+		flex-shrink: 0;
+		transition: background 0.18s var(--ease-out), border-color 0.18s var(--ease-out), color 0.18s var(--ease-out);
+	}
+
+	.download-row:hover .row-icon {
+		background: #1f1f1f;
+		border-color: #343434;
+		color: #ffffff;
+	}
+
+	.row-copy {
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	.row-title {
+		font-size: 15px;
 		font-weight: 600;
-		transition: background 0.2s, color 0.2s, border-color 0.2s, transform 0.12s, box-shadow 0.12s;
-		text-decoration: none;
+		letter-spacing: -0.015em;
+		line-height: 1.3;
+		color: #f0f0f0;
 		font-family: var(--font-mono);
 	}
 
-	.download-btn:hover {
-		background: #ff4d19;
-		color: #090909;
+	.row-spec {
+		font-size: 12px;
+		line-height: 1.45;
+		color: var(--text-3);
+		font-family: var(--font-mono);
 	}
 
-	.download-btn:active {
-		transform: translate(3px, 3px);
-		box-shadow: 1px 1px 0 #7a2409;
+	.row-arrow {
+		color: #666666;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex-shrink: 0;
+		transition: transform 0.18s var(--ease-out), color 0.18s var(--ease-out);
 	}
 
-	.download-btn.secondary {
-		background: transparent;
-		color: #b8b8b8;
-		border: 1px solid #333;
-		box-shadow: none;
+	.download-row:hover .row-arrow {
+		transform: translateX(3px);
+		color: #ff4d19;
 	}
 
-	.download-btn.secondary:hover {
-		background: transparent;
-		color: #fff;
-		border-color: #888;
+	/* Highlighted primary row (matches visitor's OS) */
+	.download-row[data-primary="true"] {
+		background: #f2f2f2;
+		border-color: #f2f2f2;
+		color: #0a0a0a;
+		box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 	}
 
-	.download-btn.secondary:active {
-		transform: none;
-		box-shadow: none;
+	.download-row[data-primary="true"]:hover {
+		background: #ffffff;
+		border-color: #ffffff;
 	}
 
-	.btn-icon {
-		font-size: 16px;
+	.download-row[data-primary="true"] .row-icon {
+		background: #e4e4e4;
+		border-color: rgba(0, 0, 0, 0.06);
+		color: #0a0a0a;
 	}
 
-	@media (max-width: 1050px) {
-		.downloads {
-			padding-inline: 28px;
-		}
+	.download-row[data-primary="true"]:hover .row-icon {
+		background: #dcdcdc;
+		border-color: rgba(0, 0, 0, 0.08);
+		color: #0a0a0a;
 	}
 
-	@media (max-width: 768px) {
-		.downloads {
-			padding: 116px 24px 80px;
-		}
+	.download-row[data-primary="true"] .row-title {
+		color: #0a0a0a;
+	}
 
-		.download-grid {
-			grid-template-columns: 1fr;
-		}
+	.download-row[data-primary="true"] .row-spec {
+		color: #525252;
+	}
+
+	.download-row[data-primary="true"] .row-arrow {
+		color: #525252;
+	}
+
+	.download-row[data-primary="true"]:hover .row-arrow {
+		color: #0a0a0a;
 	}
 
 	@media (max-width: 540px) {
 		.downloads {
-			padding: 104px 20px 64px;
+			padding: 110px 18px 72px;
 		}
 
-		.download-card {
-			padding: 24px;
+		.downloads-title {
+			margin-bottom: 26px;
+		}
+
+		.download-row {
+			padding: 14px 16px;
+			gap: 14px;
+		}
+
+		.row-icon {
+			width: 40px;
+			height: 40px;
+		}
+
+		.row-title {
+			font-size: 14px;
+		}
+
+		.row-spec {
+			font-size: 11.5px;
 		}
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.download-card, .download-btn {
+		.download-row,
+		.row-icon,
+		.row-arrow {
 			transition: none;
 		}
 	}
