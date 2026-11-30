@@ -1524,6 +1524,7 @@ fn detect_claude_isolation_mode(binary: &Path) -> Option<ClaudeIsolationMode> {
             "--tools",
             "--disable-slash-commands",
             "--no-session-persistence",
+            "--permission-mode",
             "--settings",
         ]
         .iter()
@@ -1533,7 +1534,7 @@ fn detect_claude_isolation_mode(binary: &Path) -> Option<ClaudeIsolationMode> {
         }
         if combined.contains("--safe-mode") && combined.contains("--permission-prompts") {
             Some(ClaudeIsolationMode::SafeMode)
-        } else if combined.contains("--setting-sources") && combined.contains("--permission-mode") {
+        } else if combined.contains("--setting-sources") {
             Some(ClaudeIsolationMode::SettingSourcesDontAsk)
         } else {
             None
@@ -3066,13 +3067,15 @@ fn execute_claude(
         "",
         "--strict-mcp-config",
         "--disable-slash-commands",
+        "--permission-mode",
+        "dontAsk",
     ]);
     match isolation_mode {
         ClaudeIsolationMode::SafeMode => {
             cmd.args(["--safe-mode", "--permission-prompts", "none"]);
         }
         ClaudeIsolationMode::SettingSourcesDontAsk => {
-            cmd.args(["--setting-sources", "", "--permission-mode", "dontAsk"]);
+            cmd.args(["--setting-sources", ""]);
         }
     }
     cmd.arg("--settings").arg(&settings_path);
@@ -3175,8 +3178,9 @@ fn execute_claude(
             ) {
                 return Err(session.terminate_and_classify(
                     FailureCode::InvalidOutput,
-                    "Claude Code initialized with an unrestricted permission mode in Command Mode."
-                        .to_string(),
+                    format!(
+                        "Claude Code initialized with an unrestricted permission mode ({perm_mode}) in Command Mode."
+                    ),
                 ));
             }
             let Some(account) = body.get("account").and_then(|v| v.as_object()) else {
