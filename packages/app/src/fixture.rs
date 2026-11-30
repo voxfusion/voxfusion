@@ -864,6 +864,7 @@ impl Backend for FixtureBackend {
     fn run_command(
         &self,
         provider_id: Option<String>,
+        _provider_configs: std::collections::BTreeMap<String, crate::backend::CommandProviderConfig>,
         instruction: String,
         selected_text: Option<String>,
         _app_name: Option<String>,

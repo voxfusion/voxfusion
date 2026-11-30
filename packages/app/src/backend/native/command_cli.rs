@@ -10,7 +10,7 @@
 //! with process-tree supervision, strict input/output budgets, and shutdown
 //! cancellation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,12 +20,20 @@ use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    CommandCliStatus, CommandExecutionResult, CommandProviderInfo, resolve_command_provider,
+    AppEvent, CommandCliStatus, CommandEffortOption, CommandExecutionResult, CommandModelInfo,
+    CommandProviderConfig, CommandProviderInfo, CommandSpeedOption, EventSender,
+    pick_command_mode_defaults, resolve_command_model_config, resolve_command_provider,
 };
 
 /// Maximum time spent probing whether one CLI is installed, supports text-only
 /// isolation flags, and is signed in.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long dynamically discovered model/effort/speed catalogs stay warm for
+/// hotkey executions (`list_providers` always refreshes live).
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Short TTL for failed/empty model discovery so Command Page and execution
+/// share the same fallback to CLI defaults until Refresh or expiry.
+const EMPTY_CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Maximum wall-clock time allowed for one Command Mode AI execution.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum bytes allowed for the combined prompt sent to a CLI.
@@ -99,7 +107,7 @@ fn path_exists_or_error(path: &Path) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ProviderKind {
     Claude,
     Codex,
@@ -1445,8 +1453,931 @@ fn agy_has_unsafe_global_config(binary: &Path, workdir: &Path) -> bool {
     )
 }
 
-fn probe_provider(spec: &ProviderSpec) -> CommandProviderInfo {
+type CatalogCacheKey = (ProviderKind, PathBuf, u64, Option<std::time::SystemTime>);
+type CatalogCacheEntry = (Instant, u64, Vec<CommandModelInfo>);
+
+static CATALOG_CACHE: LazyLock<Mutex<HashMap<CatalogCacheKey, CatalogCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROVIDER_SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn next_provider_revision() -> u64 {
+    PROVIDER_SNAPSHOT_REVISION.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn binary_cache_key(kind: ProviderKind, binary: &Path) -> Option<CatalogCacheKey> {
+    std::fs::metadata(binary)
+        .ok()
+        .map(|meta| (kind, binary.to_path_buf(), meta.len(), meta.modified().ok()))
+}
+
+fn read_cached_catalog(kind: ProviderKind, binary: &Path) -> Option<(u64, Vec<CommandModelInfo>)> {
+    let key = binary_cache_key(kind, binary)?;
+    let cache = CATALOG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (captured_at, revision, models) = cache.get(&key)?;
+    let ttl = if models.is_empty() {
+        EMPTY_CATALOG_CACHE_TTL
+    } else {
+        CATALOG_CACHE_TTL
+    };
+    if captured_at.elapsed() <= ttl {
+        Some((*revision, models.clone()))
+    } else {
+        None
+    }
+}
+
+fn current_provider_revision() -> u64 {
+    PROVIDER_SNAPSHOT_REVISION.load(Ordering::Relaxed)
+}
+
+fn store_cached_catalog_if_current(
+    kind: ProviderKind,
+    binary: &Path,
+    models: &[CommandModelInfo],
+    started_rev: u64,
+) -> (Vec<CommandModelInfo>, u64) {
+    let mut cache = CATALOG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = binary_cache_key(kind, binary) {
+        if let Some((_, existing_rev, existing_models)) = cache.get(&key)
+            && *existing_rev > started_rev
+        {
+            return (existing_models.clone(), *existing_rev);
+        }
+        let revision = next_provider_revision();
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key, (Instant::now(), revision, models.to_vec()));
+        return (models.to_vec(), revision);
+    }
+    (models.to_vec(), next_provider_revision())
+}
+
+fn store_cached_catalog(kind: ProviderKind, binary: &Path, models: &[CommandModelInfo]) -> u64 {
+    let mut cache = CATALOG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let revision = next_provider_revision();
+    if let Some(key) = binary_cache_key(kind, binary) {
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key, (Instant::now(), revision, models.to_vec()));
+    }
+    revision
+}
+
+fn clear_cached_catalog_for_kind(kind: ProviderKind) -> u64 {
+    let mut cache = CATALOG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|key, _| key.0 != kind);
+    next_provider_revision()
+}
+
+/// Validates that a model, reasoning effort, or speed tier identifier coming
+/// from a CLI catalog or persisted settings cannot inject CLI flags, quotes,
+/// TOML metacharacters, or whitespace.
+fn is_safe_cli_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@'))
+}
+
+fn format_effort_label(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "none" => "None".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra High".into(),
+        "max" => "Max".into(),
+        "ultra" => "Ultra".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn parse_claude_models_from_initialize(
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<CommandModelInfo> {
+    let Some(raw_models) = body.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let fast_mode_state = body
+        .get("fast_mode_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("off");
+    let fast_mode_disabled = body
+        .get("fast_mode_disabled_reason")
+        .and_then(|v| v.as_str())
+        .is_some();
+    let claude_fast_tier = if fast_mode_disabled {
+        None
+    } else if fast_mode_state.eq_ignore_ascii_case("on") {
+        Some(None)
+    } else if fast_mode_state.eq_ignore_ascii_case("cooldown") {
+        Some(Some(
+            "Fast mode is temporarily in cooldown on your Claude account.".to_string(),
+        ))
+    } else {
+        None
+    };
+
+    let default_resolved = raw_models
+        .iter()
+        .find(|m| {
+            m.get("value")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("default"))
+        })
+        .and_then(|m| m.get("resolvedModel").and_then(|v| v.as_str()))
+        .map(str::to_string);
+
+    let has_concrete = raw_models.iter().any(|m| {
+        m.get("value")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+    });
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw_models {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let raw_value = obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if has_concrete && raw_value.eq_ignore_ascii_case("default") {
+            continue;
+        }
+        let resolved = obj
+            .get("resolvedModel")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let id = if !raw_value.is_empty() {
+            raw_value
+        } else {
+            resolved
+        };
+        if !is_safe_cli_token(id) || !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+
+        let name = obj
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let supports_effort = obj
+            .get("supportsEffort")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let effort_levels = if supports_effort {
+            obj.get("supportedEffortLevels")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .filter(|lvl| is_safe_cli_token(lvl))
+                        .map(|lvl| CommandEffortOption {
+                            id: lvl.to_string(),
+                            name: format_effort_label(lvl),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut speed_tiers = Vec::new();
+        if let Some(disabled_reason) = &claude_fast_tier
+            && obj
+                .get("supportsFastMode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            speed_tiers.push(CommandSpeedOption {
+                id: "fast".into(),
+                name: "Fast".into(),
+                description: Some("Faster responses via Claude fast mode".into()),
+                disabled_reason: disabled_reason.clone(),
+            });
+        }
+
+        let cli_default = default_resolved
+            .as_deref()
+            .is_some_and(|def| def.eq_ignore_ascii_case(resolved) || def.eq_ignore_ascii_case(id));
+
+        out.push(CommandModelInfo {
+            id: id.to_string(),
+            name,
+            description,
+            effort_levels,
+            speed_tiers,
+            cli_default,
+        });
+    }
+    out
+}
+
+fn discover_claude_models(binary: &Path, spec: &'static ProviderSpec) -> Vec<CommandModelInfo> {
+    let Some(caps) = detect_claude_capabilities(binary) else {
+        return Vec::new();
+    };
+    let Ok(workdir) = TempWorkDir::create() else {
+        return Vec::new();
+    };
+    let settings_path = workdir.path().join("claude-settings.json");
+    // Opt into fast mode during the initialize-only probe (no user prompt is
+    // ever sent) so Claude reports the real account/server `fast_mode_state`
+    // instead of stopping early at `sdk_opt_in_required`.
+    if std::fs::write(&settings_path, "{\"disableAllHooks\":true,\"fastMode\":true}").is_err() {
+        return Vec::new();
+    }
+
+    let mut cmd = prepare_command(binary, Some(workdir.path()));
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-hook-events",
+        "--no-session-persistence",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--permission-mode",
+        "dontAsk",
+    ]);
+    match caps.mode {
+        ClaudeIsolationMode::SafeMode => {
+            cmd.args(["--safe-mode", "--permission-prompts", "none"]);
+        }
+        ClaudeIsolationMode::SettingSourcesDontAsk => {
+            cmd.args(["--setting-sources", ""]);
+        }
+    }
+    cmd.arg("--settings").arg(&settings_path);
+
+    let Ok(mut session) = InteractiveCliSession::spawn(cmd, &[workdir.path()], PROBE_TIMEOUT, spec)
+    else {
+        return Vec::new();
+    };
+    let init_request_id = "vf-probe-init-1";
+    if session
+        .send_json(&serde_json::json!({
+            "type": "control_request",
+            "request_id": init_request_id,
+            "request": { "subtype": "initialize" }
+        }))
+        .is_err()
+    {
+        return Vec::new();
+    }
+
+    let mut saw_verified_init = false;
+    while let Ok(Some(line)) = session.next_line() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            break;
+        };
+        if !matches!(
+            check_claude_event_isolation(&val, &mut saw_verified_init, false),
+            ClaudeEventCheck::Ok
+        ) {
+            break;
+        }
+        if val.get("type").and_then(|v| v.as_str()) == Some("control_response")
+            && let Some(resp) = val.get("response").and_then(|v| v.as_object())
+            && resp.get("request_id").and_then(|v| v.as_str()) == Some(init_request_id)
+        {
+            if resp.get("subtype").and_then(|v| v.as_str()) == Some("success")
+                && let Some(body) = resp.get("response").and_then(|v| v.as_object())
+            {
+                return parse_claude_models_from_initialize(body);
+            }
+            break;
+        }
+    }
+    Vec::new()
+}
+
+fn parse_codex_models_page(result: &serde_json::Value) -> (Vec<CommandModelInfo>, Option<String>) {
+    let mut out = Vec::new();
+    let Some(data) = result.get("data").and_then(|v| v.as_array()) else {
+        return (out, None);
+    };
+
+    for entry in data {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("model").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_cli_token(id) {
+            continue;
+        }
+        let name = obj
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut effort_levels = Vec::new();
+        let mut seen_efforts = HashSet::new();
+        if let Some(effs) = obj
+            .get("supportedReasoningEfforts")
+            .and_then(|v| v.as_array())
+        {
+            for eff in effs {
+                let raw = eff
+                    .get("reasoningEffort")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| eff.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if is_safe_cli_token(raw) && seen_efforts.insert(raw.to_ascii_lowercase()) {
+                    effort_levels.push(CommandEffortOption {
+                        id: raw.to_string(),
+                        name: format_effort_label(raw),
+                    });
+                }
+            }
+        }
+
+        let mut speed_tiers = Vec::new();
+        let mut seen_speeds = HashSet::new();
+        if let Some(tiers) = obj.get("serviceTiers").and_then(|v| v.as_array()) {
+            for tier in tiers {
+                let Some(tier_obj) = tier.as_object() else {
+                    continue;
+                };
+                let tier_id = tier_obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !is_safe_cli_token(tier_id)
+                    || tier_id.eq_ignore_ascii_case("standard")
+                    || tier_id.eq_ignore_ascii_case("default")
+                    || !seen_speeds.insert(tier_id.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                let tier_name = tier_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(tier_id)
+                    .to_string();
+                let tier_desc = tier_obj
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                speed_tiers.push(CommandSpeedOption {
+                    id: tier_id.to_string(),
+                    name: tier_name,
+                    description: tier_desc,
+                    disabled_reason: None,
+                });
+            }
+        }
+        if speed_tiers.is_empty()
+            && let Some(add_tiers) = obj.get("additionalSpeedTiers").and_then(|v| v.as_array())
+        {
+            for tier in add_tiers {
+                let raw = tier.as_str().map(str::trim).unwrap_or("");
+                let mapped = match raw.to_ascii_lowercase().as_str() {
+                    "fast" | "priority" => Some(("priority", "Fast")),
+                    "ultrafast" => Some(("ultrafast", "Ultrafast")),
+                    _ if is_safe_cli_token(raw) => Some((raw, raw)),
+                    _ => None,
+                };
+                if let Some((tier_id, tier_name)) = mapped
+                    && seen_speeds.insert(tier_id.to_ascii_lowercase())
+                {
+                    speed_tiers.push(CommandSpeedOption {
+                        id: tier_id.to_string(),
+                        name: tier_name.to_string(),
+                        description: None,
+                        disabled_reason: None,
+                    });
+                }
+            }
+        }
+
+        let cli_default = obj
+            .get("isDefault")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        out.push(CommandModelInfo {
+            id: id.to_string(),
+            name,
+            description,
+            effort_levels,
+            speed_tiers,
+            cli_default,
+        });
+    }
+
+    let next_cursor = result
+        .get("nextCursor")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    (out, next_cursor)
+}
+
+fn prepare_isolated_codex_home(workdir: &Path) -> Option<PathBuf> {
+    let iso_home = workdir.join("codex-home");
+    std::fs::create_dir_all(&iso_home).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&iso_home, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let real_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".codex")));
+
+    // Copy ONLY credential files (never `config.toml`, `model_catalog_json`,
+    // plugins, hooks, or skills) so `codex app-server` discovers the exact
+    // same model catalog that `codex exec --ignore-user-config` can run.
+    if let Some(real_home) = real_home {
+        for filename in ["auth.json", "credentials.json"] {
+            let src = real_home.join(filename);
+            let Ok(meta) = std::fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+                continue;
+            }
+            let dst = iso_home.join(filename);
+            if let Ok(bytes) = std::fs::read(&src) {
+                let _ = std::fs::write(&dst, bytes);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+
+    Some(iso_home)
+}
+
+fn discover_codex_models(binary: &Path, spec: &'static ProviderSpec) -> Vec<CommandModelInfo> {
+    let Ok(workdir) = TempWorkDir::create() else {
+        return Vec::new();
+    };
+    let Some(iso_home) = prepare_isolated_codex_home(workdir.path()) else {
+        return Vec::new();
+    };
+    let mut cmd = prepare_command(binary, Some(workdir.path()));
+    cmd.env("CODEX_HOME", &iso_home);
+    cmd.args([
+        "app-server",
+        "--stdio",
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "unified_exec",
+        "--disable",
+        "hooks",
+        "--disable",
+        "apps",
+        "--disable",
+        "plugins",
+        "--disable",
+        "remote_plugin",
+        "--disable",
+        "multi_agent",
+        "-c",
+        "web_search=\"disabled\"",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "project_doc_max_bytes=0",
+        "-c",
+        "approval_policy=\"never\"",
+    ]);
+
+    let Ok(mut session) = InteractiveCliSession::spawn(cmd, &[workdir.path()], PROBE_TIMEOUT, spec)
+    else {
+        return Vec::new();
+    };
+
+    let wait_for_id = |session: &mut InteractiveCliSession, target_id: u64| -> Option<serde_json::Value> {
+        while let Ok(Some(line)) = session.next_line() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if val.get("id").and_then(|v| v.as_u64()) == Some(target_id) {
+                return val.get("result").cloned();
+            }
+        }
+        None
+    };
+
+    if session
+        .send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "voxfusion",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if wait_for_id(&mut session, 1).is_none() {
+        return Vec::new();
+    }
+    if session
+        .send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "initialized"
+        }))
+        .is_err()
+    {
+        return Vec::new();
+    }
+
+    let mut all_models = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for page_idx in 0u64..5 {
+        let req_id = 2 + page_idx;
+        let mut params = serde_json::json!({ "includeHidden": false });
+        if let Some(ref cur) = cursor {
+            params["cursor"] = serde_json::Value::String(cur.clone());
+        }
+        if session
+            .send_json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "model/list",
+                "params": params
+            }))
+            .is_err()
+        {
+            break;
+        }
+        let Some(result) = wait_for_id(&mut session, req_id) else {
+            break;
+        };
+        let (page, next) = parse_codex_models_page(&result);
+        for model in page {
+            if seen_ids.insert(model.id.to_ascii_lowercase()) {
+                all_models.push(model);
+            }
+        }
+        match next {
+            Some(next_cur) => cursor = Some(next_cur),
+            None => break,
+        }
+    }
+    all_models
+}
+
+fn find_agy_config_option<'a>(
+    config_options: &'a [serde_json::Value],
+    category: &str,
+    fallback_ids: &[&str],
+) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+    config_options
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|obj| {
+            obj.get("category")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.eq_ignore_ascii_case(category))
+                || obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| fallback_ids.iter().any(|cand| id.eq_ignore_ascii_case(cand)))
+        })
+}
+
+fn parse_agy_models_from_session(session_res: &serde_json::Value) -> Vec<CommandModelInfo> {
+    let config_options = session_res
+        .get("configOptions")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let available_model_ids: HashSet<String> = session_res
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("modelId").and_then(|v| v.as_str()))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let all_thought_levels: Vec<CommandEffortOption> =
+        find_agy_config_option(config_options, "thought_level", &["thought_level", "reasoning_effort"])
+            .and_then(|opt| opt.get("options"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let value = item.get("value").and_then(|v| v.as_str()).map(str::trim)?;
+                        if !is_safe_cli_token(value) {
+                            return None;
+                        }
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format_effort_label(value));
+                        Some(CommandEffortOption {
+                            id: value.to_string(),
+                            name,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+    let session_speed_tiers: Vec<CommandSpeedOption> = find_agy_config_option(
+        config_options,
+        "speed",
+        &["speed", "service_tier", "fast_mode"],
+    )
+    .and_then(|opt| opt.get("options"))
+    .and_then(|v| v.as_array())
+    .map(|arr| {
+        arr.iter()
+            .filter_map(|item| {
+                let value = item.get("value").and_then(|v| v.as_str()).map(str::trim)?;
+                if !is_safe_cli_token(value)
+                    || value.eq_ignore_ascii_case("standard")
+                    || value.eq_ignore_ascii_case("default")
+                {
+                    return None;
+                }
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(value)
+                    .to_string();
+                let description = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(CommandSpeedOption {
+                    id: value.to_string(),
+                    name,
+                    description,
+                    disabled_reason: None,
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+
+    let Some(model_opt) = find_agy_config_option(config_options, "model", &["model"]) else {
+        return Vec::new();
+    };
+    let current_model = model_opt
+        .get("currentValue")
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    let Some(options) = model_opt.get("options").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in options {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let value = obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_cli_token(value) || !seen.insert(value.to_ascii_lowercase()) {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(value)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Derive each model's exact supported thinking levels from `models.availableModels`
+        // (e.g. `gemini-3.8-flash-low/medium/high` vs `gemini-4-neon-xhigh`).
+        let effort_levels = if !all_thought_levels.is_empty() && !available_model_ids.is_empty() {
+            let lower_id = value.to_ascii_lowercase();
+            let matched: Vec<CommandEffortOption> = all_thought_levels
+                .iter()
+                .filter(|lvl| {
+                    available_model_ids
+                        .contains(&format!("{lower_id}-{}", lvl.id.to_ascii_lowercase()))
+                })
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                matched
+            } else if available_model_ids.contains(&lower_id) {
+                Vec::new()
+            } else {
+                all_thought_levels.clone()
+            }
+        } else {
+            all_thought_levels.clone()
+        };
+
+        let cli_default = current_model.is_some_and(|cur| cur.eq_ignore_ascii_case(value));
+        out.push(CommandModelInfo {
+            id: value.to_string(),
+            name,
+            description,
+            effort_levels,
+            speed_tiers: session_speed_tiers.clone(),
+            cli_default,
+        });
+    }
+    out
+}
+
+fn discover_agy_models(binary: &Path, spec: &'static ProviderSpec) -> Vec<CommandModelInfo> {
+    let Ok(workdir) = TempWorkDir::create() else {
+        return Vec::new();
+    };
+    if std::fs::create_dir(workdir.path().join(".git")).is_err() {
+        return Vec::new();
+    }
+    let Ok(settings_dir) = AgyCliSettingsDir::create() else {
+        return Vec::new();
+    };
+    let acp_log_path = workdir.path().join("acp.log");
+
+    let mut cmd = prepare_command(binary, Some(workdir.path()));
+    cmd.args([
+        "acp",
+        "--stdio",
+        "--sandbox",
+        "--include-default-customizations=false",
+        "--disable-telemetry",
+        "--cli_dir_name",
+        settings_dir.subdir_name(),
+        "--log-file",
+    ])
+    .arg(&acp_log_path);
+
+    let Ok(mut session) = InteractiveCliSession::spawn(
+        cmd,
+        &[workdir.path(), settings_dir.path()],
+        PROBE_TIMEOUT,
+        spec,
+    ) else {
+        return Vec::new();
+    };
+
+    let Ok(init_res) = acp_request(
+        &mut session,
+        1,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "voxfusion",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }),
+        None,
+        spec,
+    ) else {
+        return Vec::new();
+    };
+    if init_res.get("protocolVersion").and_then(|v| v.as_u64()) != Some(1) {
+        return Vec::new();
+    }
+
+    let Ok(session_res) = acp_request(
+        &mut session,
+        2,
+        "session/new",
+        serde_json::json!({
+            "cwd": workdir.path().to_string_lossy(),
+            "mcpServers": []
+        }),
+        None,
+        spec,
+    ) else {
+        return Vec::new();
+    };
+
+    if !verify_agy_acp_settings_loaded(&acp_log_path, settings_dir.subdir_name()) {
+        return Vec::new();
+    }
+    parse_agy_models_from_session(&session_res)
+}
+
+fn discover_or_cached_models(
+    spec: &'static ProviderSpec,
+    binary: &Path,
+    bypass_cache: bool,
+) -> (Vec<CommandModelInfo>, u64) {
+    if !bypass_cache
+        && let Some((revision, cached)) = read_cached_catalog(spec.kind, binary)
+    {
+        return (cached, revision);
+    }
+    let started_rev = current_provider_revision();
+    let models = match spec.kind {
+        ProviderKind::Claude => discover_claude_models(binary, spec),
+        ProviderKind::Codex => discover_codex_models(binary, spec),
+        ProviderKind::Agy => discover_agy_models(binary, spec),
+    };
+    store_cached_catalog_if_current(spec.kind, binary, &models, started_rev)
+}
+
+fn probe_provider(spec: &'static ProviderSpec, bypass_catalog_cache: bool) -> CommandProviderInfo {
     let Some(binary) = resolve_binary(spec.candidates) else {
+        let revision = clear_cached_catalog_for_kind(spec.kind);
         return CommandProviderInfo {
             id: spec.id.into(),
             name: spec.name.into(),
@@ -1454,6 +2385,10 @@ fn probe_provider(spec: &ProviderSpec) -> CommandProviderInfo {
             status: CommandCliStatus::NotInstalled,
             binary_path: None,
             detail: None,
+            models: Vec::new(),
+            default_model: None,
+            default_effort: None,
+            revision,
         };
     };
 
@@ -1464,6 +2399,15 @@ fn probe_provider(spec: &ProviderSpec) -> CommandProviderInfo {
         ProviderKind::Agy => probe_agy(&binary, spec),
     };
 
+    let (models, default_model, default_effort, revision) = if status == CommandCliStatus::Ready {
+        let (models, revision) = discover_or_cached_models(spec, &binary, bypass_catalog_cache);
+        let (default_model, default_effort) = pick_command_mode_defaults(spec.id, &models);
+        (models, default_model, default_effort, revision)
+    } else {
+        let revision = clear_cached_catalog_for_kind(spec.kind);
+        (Vec::new(), None, None, revision)
+    };
+
     CommandProviderInfo {
         id: spec.id.into(),
         name: spec.name.into(),
@@ -1471,6 +2415,10 @@ fn probe_provider(spec: &ProviderSpec) -> CommandProviderInfo {
         status,
         binary_path,
         detail,
+        models,
+        default_model,
+        default_effort,
+        revision,
     }
 }
 
@@ -1482,12 +2430,19 @@ enum ClaudeIsolationMode {
     SettingSourcesDontAsk,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClaudeCapabilities {
+    mode: ClaudeIsolationMode,
+    supports_model: bool,
+    supports_effort: bool,
+}
+
 type ClaudeHelpCacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
 
-static CLAUDE_ISOLATION_CACHE: LazyLock<Mutex<HashMap<ClaudeHelpCacheKey, ClaudeIsolationMode>>> =
+static CLAUDE_ISOLATION_CACHE: LazyLock<Mutex<HashMap<ClaudeHelpCacheKey, ClaudeCapabilities>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn detect_claude_isolation_mode(binary: &Path) -> Option<ClaudeIsolationMode> {
+fn detect_claude_capabilities(binary: &Path) -> Option<ClaudeCapabilities> {
     let cache_key = std::fs::metadata(binary)
         .ok()
         .map(|meta| (binary.to_path_buf(), meta.len(), meta.modified().ok()));
@@ -1503,7 +2458,7 @@ fn detect_claude_isolation_mode(binary: &Path) -> Option<ClaudeIsolationMode> {
 
     let mut cmd = prepare_command(binary, None);
     cmd.arg("--help");
-    let mode = run_supervised(
+    let caps = run_supervised(
         cmd,
         None,
         PROBE_TIMEOUT,
@@ -1532,16 +2487,21 @@ fn detect_claude_isolation_mode(binary: &Path) -> Option<ClaudeIsolationMode> {
         if !core_ok {
             return None;
         }
-        if combined.contains("--safe-mode") && combined.contains("--permission-prompts") {
-            Some(ClaudeIsolationMode::SafeMode)
+        let mode = if combined.contains("--safe-mode") && combined.contains("--permission-prompts") {
+            ClaudeIsolationMode::SafeMode
         } else if combined.contains("--setting-sources") {
-            Some(ClaudeIsolationMode::SettingSourcesDontAsk)
+            ClaudeIsolationMode::SettingSourcesDontAsk
         } else {
-            None
-        }
+            return None;
+        };
+        Some(ClaudeCapabilities {
+            mode,
+            supports_model: combined.contains("--model"),
+            supports_effort: combined.contains("--effort"),
+        })
     });
 
-    if let (Some(key), Some(found)) = (cache_key, mode) {
+    if let (Some(key), Some(found)) = (cache_key, caps) {
         let mut cache = CLAUDE_ISOLATION_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1550,11 +2510,11 @@ fn detect_claude_isolation_mode(binary: &Path) -> Option<ClaudeIsolationMode> {
         }
         cache.insert(key, found);
     }
-    mode
+    caps
 }
 
 fn probe_claude(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option<String>) {
-    if detect_claude_isolation_mode(binary).is_none() {
+    if detect_claude_capabilities(binary).is_none() {
         return (
             CommandCliStatus::Unavailable,
             Some("Update Claude Code to a version that supports isolated stream-json mode.".into()),
@@ -1836,7 +2796,7 @@ pub fn list_providers() -> Vec<CommandProviderInfo> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = PROVIDERS
             .iter()
-            .map(|spec| scope.spawn(move || probe_provider(spec)))
+            .map(|spec| scope.spawn(move || probe_provider(spec, true)))
             .collect();
 
         handles
@@ -1850,6 +2810,10 @@ pub fn list_providers() -> Vec<CommandProviderInfo> {
                     status: CommandCliStatus::NotInstalled,
                     binary_path: None,
                     detail: None,
+                    models: Vec::new(),
+                    default_model: None,
+                    default_effort: None,
+                    revision: 0,
                 })
             })
             .collect()
@@ -1920,35 +2884,48 @@ pub fn build_prompt(
     prompt
 }
 
+fn emit_provider_update(events: Option<&EventSender>, info: &CommandProviderInfo) {
+    if let Some(events) = events {
+        events.emit(AppEvent::CommandProviderUpdated(info.clone()));
+    }
+}
+
 /// Resolves the provider for execution using the exact same rules as the UI
 /// (`resolve_command_provider`):
 /// - Explicit provider ID probes ONLY that provider and never silently falls
 ///   back to another vendor.
 /// - `None` (Auto) probes in priority order and returns the first `Ready` CLI
 ///   immediately without waiting on slower providers.
-fn select_provider(preferred_id: Option<&str>) -> Result<(&'static ProviderSpec, PathBuf), String> {
+fn select_provider(
+    preferred_id: Option<&str>,
+    events: Option<&EventSender>,
+) -> Result<(&'static ProviderSpec, PathBuf, CommandProviderInfo), String> {
     let explicit = preferred_id
         .map(str::trim)
         .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("auto"));
 
     if let Some(id) = explicit {
         let spec = find_spec(id).ok_or_else(|| format!("Unknown Command Mode CLI: {id}"))?;
-        let info = probe_provider(spec);
+        let info = probe_provider(spec, false);
+        emit_provider_update(events, &info);
         let chosen = resolve_command_provider(Some(id), std::slice::from_ref(&info))?;
         let path = chosen
             .binary_path
             .as_deref()
             .ok_or_else(|| format!("{} (`{}`) is not installed on this PC.", spec.name, spec.command))?;
-        return Ok((spec, PathBuf::from(path)));
+        let path = PathBuf::from(path);
+        return Ok((spec, path, info));
     }
 
     let mut probed = Vec::with_capacity(PROVIDERS.len());
     for spec in PROVIDERS {
-        let info = probe_provider(spec);
+        let info = probe_provider(spec, false);
+        emit_provider_update(events, &info);
         if info.status == CommandCliStatus::Ready
             && let Some(path) = info.binary_path.as_deref()
         {
-            return Ok((spec, PathBuf::from(path)));
+            let path = PathBuf::from(path);
+            return Ok((spec, path, info));
         }
         probed.push(info);
     }
@@ -2032,10 +3009,12 @@ fn classify_cli_failure(spec: &ProviderSpec, outcome: &ProcessOutcome) -> (Failu
 
 pub fn run_command(
     provider_id: Option<&str>,
+    provider_configs: &BTreeMap<String, CommandProviderConfig>,
     instruction: &str,
     selected_text: Option<&str>,
     app_name: Option<&str>,
     domain: Option<&str>,
+    events: Option<&EventSender>,
 ) -> Result<CommandExecutionResult, String> {
     if is_shutting_down() {
         return Err("VoxFusion is shutting down.".to_string());
@@ -2056,7 +3035,7 @@ pub fn run_command(
         return Err("Selected text is too large for Command Mode (256 KB limit).".to_string());
     }
 
-    let (spec, binary) = select_provider(provider_id).inspect_err(|err| {
+    let (spec, binary, info) = select_provider(provider_id, events).inspect_err(|err| {
         log::warn!(
             target: "command",
             "command_provider_unavailable requested={:?} detail={:?}",
@@ -2064,22 +3043,40 @@ pub fn run_command(
             err
         );
     })?;
+    let effective = resolve_command_model_config(&info, provider_configs.get(spec.id));
     let workdir = TempWorkDir::create()?;
     let started = Instant::now();
 
     log::info!(
         target: "command",
-        "command_execution_started provider={} has_selection={} instruction_chars={}",
+        "command_execution_started provider={} model={:?} effort={:?} speed={:?} has_selection={} instruction_chars={}",
         spec.id,
+        effective.model,
+        effective.effort,
+        effective.speed,
         selected_text.is_some_and(|s| !s.trim().is_empty()),
         instruction.chars().count()
     );
 
     let result = match spec.kind {
-        ProviderKind::Claude => execute_claude(&binary, workdir.path(), &prompt, spec, true),
-        ProviderKind::Codex => execute_codex(&binary, workdir.path(), &prompt, spec),
-        ProviderKind::Agy => execute_agy(&binary, workdir.path(), &prompt, spec),
+        ProviderKind::Claude => {
+            execute_claude(&binary, workdir.path(), &prompt, spec, &effective, true)
+        }
+        ProviderKind::Codex => execute_codex(&binary, workdir.path(), &prompt, spec, &effective),
+        ProviderKind::Agy => execute_agy(&binary, workdir.path(), &prompt, spec, &effective),
     };
+
+    if let Some((updated_rev, updated_models)) = read_cached_catalog(spec.kind, &binary)
+        && updated_rev > info.revision
+    {
+        let (default_model, default_effort) = pick_command_mode_defaults(spec.id, &updated_models);
+        let mut updated_info = info;
+        updated_info.models = updated_models;
+        updated_info.default_model = default_model;
+        updated_info.default_effort = default_effort;
+        updated_info.revision = updated_rev;
+        emit_provider_update(events, &updated_info);
+    }
 
     let output = match result {
         Ok(text) => text,
@@ -3018,6 +4015,7 @@ fn execute_claude(
     workdir: &Path,
     prompt: &str,
     spec: &'static ProviderSpec,
+    config: &CommandProviderConfig,
     pre_verified_doctor: bool,
 ) -> CliRunResult {
     if claude_has_managed_policy() {
@@ -3035,7 +4033,7 @@ fn execute_claude(
         ));
     }
 
-    let Some(isolation_mode) = detect_claude_isolation_mode(binary) else {
+    let Some(caps) = detect_claude_capabilities(binary) else {
         return Err((
             FailureCode::ProcessFailed,
             None,
@@ -3043,8 +4041,17 @@ fn execute_claude(
         ));
     };
 
+    let fast_mode_requested = config
+        .speed
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("fast"));
+    let settings_json = if fast_mode_requested {
+        "{\"disableAllHooks\":true,\"fastMode\":true}"
+    } else {
+        "{\"disableAllHooks\":true}"
+    };
     let settings_path = workdir.join("claude-settings.json");
-    std::fs::write(&settings_path, "{\"disableAllHooks\":true}").map_err(|_| {
+    std::fs::write(&settings_path, settings_json).map_err(|_| {
         (
             FailureCode::ProcessFailed,
             None,
@@ -3069,13 +4076,23 @@ fn execute_claude(
         "--permission-mode",
         "dontAsk",
     ]);
-    match isolation_mode {
+    match caps.mode {
         ClaudeIsolationMode::SafeMode => {
             cmd.args(["--safe-mode", "--permission-prompts", "none"]);
         }
         ClaudeIsolationMode::SettingSourcesDontAsk => {
             cmd.args(["--setting-sources", ""]);
         }
+    }
+    if caps.supports_model
+        && let Some(model) = config.model.as_deref().filter(|m| is_safe_cli_token(m))
+    {
+        cmd.args(["--model", model]);
+    }
+    if caps.supports_effort
+        && let Some(effort) = config.effort.as_deref().filter(|e| is_safe_cli_token(e))
+    {
+        cmd.args(["--effort", effort]);
     }
     cmd.arg("--settings").arg(&settings_path);
 
@@ -3194,6 +4211,28 @@ fn execute_claude(
                     "Team or Enterprise Claude accounts may enforce managed hooks that cannot be disabled in Command Mode."
                         .to_string(),
                 ));
+            }
+            if fast_mode_requested {
+                let fast_state = body
+                    .get("fast_mode_state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("off");
+                let live_models = parse_claude_models_from_initialize(body);
+                if !fast_state.eq_ignore_ascii_case("on") {
+                    store_cached_catalog(ProviderKind::Claude, binary, &live_models);
+                    let detail = if fast_state.eq_ignore_ascii_case("cooldown") {
+                        "Claude fast mode is temporarily in cooldown for this account."
+                    } else {
+                        "Claude fast mode is currently unavailable for this account or model."
+                    };
+                    return Err(session.terminate_and_classify(
+                        FailureCode::ProcessFailed,
+                        detail.to_string(),
+                    ));
+                }
+                if !live_models.is_empty() {
+                    store_cached_catalog(ProviderKind::Claude, binary, &live_models);
+                }
             }
             initialized = true;
             break;
@@ -3358,6 +4397,7 @@ fn execute_codex(
     workdir: &Path,
     prompt: &str,
     spec: &ProviderSpec,
+    config: &CommandProviderConfig,
 ) -> CliRunResult {
     let output_file = workdir.join("last-message.txt");
     let mut cmd = prepare_command(binary, Some(workdir));
@@ -3407,10 +4447,17 @@ fn execute_codex(
         "read-only",
         "--color",
         "never",
-        "-o",
-    ])
-    .arg(&output_file)
-    .arg("-");
+    ]);
+    if let Some(model) = config.model.as_deref().filter(|m| is_safe_cli_token(m)) {
+        cmd.args(["-m", model]);
+    }
+    if let Some(effort) = config.effort.as_deref().filter(|e| is_safe_cli_token(e)) {
+        cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
+    }
+    if let Some(speed) = config.speed.as_deref().filter(|s| is_safe_cli_token(s)) {
+        cmd.args(["-c", &format!("service_tier=\"{speed}\"")]);
+    }
+    cmd.arg("-o").arg(&output_file).arg("-");
 
     let budget = OutputBudget::new(MAX_OUTPUT_BYTES);
     let outcome = run_supervised(
@@ -3950,6 +4997,7 @@ fn execute_agy(
     workdir: &Path,
     prompt: &str,
     spec: &'static ProviderSpec,
+    config: &CommandProviderConfig,
 ) -> CliRunResult {
     // Stop workspace customization discovery right at our isolated temp directory
     // before running the global/workspace audit from this exact `workdir`.
@@ -4089,6 +5137,143 @@ fn execute_agy(
                 FailureCode::ProcessFailed,
                 "Antigravity CLI did not advertise a restricted ACP mode for Command Mode."
                     .to_string(),
+            ));
+        }
+    }
+
+    let has_requested_config = config.has_overrides();
+    if has_requested_config {
+        let live_agy_models = parse_agy_models_from_session(&session_res);
+        store_cached_catalog(ProviderKind::Agy, binary, &live_agy_models);
+    }
+
+    // 3b. Resolve requested model, thinking level, and (if advertised) speed
+    //     against the live ACP session, apply via `session/set_config_option`,
+    //     and positively verify the final `currentValue` of every requested
+    //     option before sending the prompt.
+    let mut current_config_options = session_res
+        .get("configOptions")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let agy_updates: [(&str, &str, &[&str], Option<&str>); 3] = [
+        ("model", "model", &["model"], config.model.as_deref()),
+        (
+            "thought_level",
+            "reasoning effort",
+            &["thought_level", "reasoning_effort"],
+            config.effort.as_deref(),
+        ),
+        (
+            "speed",
+            "speed tier",
+            &["speed", "service_tier", "fast_mode"],
+            config.speed.as_deref(),
+        ),
+    ];
+
+    for (category, label, fallback_ids, wanted) in agy_updates {
+        let Some(wanted) = wanted else {
+            continue;
+        };
+        if !is_safe_cli_token(wanted) {
+            return Err(session.terminate_and_classify(
+                FailureCode::ProcessFailed,
+                format!("Invalid {} setting ({wanted}) for {}.", label, spec.name),
+            ));
+        }
+        let Some(opt) = find_agy_config_option(&current_config_options, category, fallback_ids)
+        else {
+            return Err(session.terminate_and_classify(
+                FailureCode::ProcessFailed,
+                format!(
+                    "{} does not advertise the selected {} ({wanted}).",
+                    spec.name, label
+                ),
+            ));
+        };
+        let Some(config_id) = opt
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return Err(session.terminate_and_classify(
+                FailureCode::InvalidOutput,
+                format!(
+                    "{} returned an invalid ACP configuration option for {}.",
+                    spec.name, label
+                ),
+            ));
+        };
+        if opt
+            .get("currentValue")
+            .and_then(|v| v.as_str())
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(wanted))
+        {
+            continue;
+        }
+        let Some(matched_value) = opt
+            .get("options")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("value").and_then(|v| v.as_str()))
+                    .find(|v| v.eq_ignore_ascii_case(wanted))
+                    .map(str::to_string)
+            })
+        else {
+            return Err(session.terminate_and_classify(
+                FailureCode::ProcessFailed,
+                format!(
+                    "{} does not offer the selected {} ({wanted}).",
+                    spec.name, label
+                ),
+            ));
+        };
+
+        let cfg_req_id = next_id;
+        next_id += 1;
+        let cfg_res = acp_request(
+            &mut session,
+            cfg_req_id,
+            "session/set_config_option",
+            serde_json::json!({
+                "sessionId": acp_session_id,
+                "configId": config_id,
+                "value": matched_value
+            }),
+            None,
+            spec,
+        )?;
+        let Some(updated) = cfg_res.get("configOptions").and_then(|v| v.as_array()) else {
+            return Err(session.terminate_and_classify(
+                FailureCode::InvalidOutput,
+                format!(
+                    "{} did not confirm updated ACP `configOptions` after setting {}.",
+                    spec.name, label
+                ),
+            ));
+        };
+        current_config_options = updated.clone();
+    }
+
+    for (category, label, fallback_ids, wanted) in agy_updates {
+        let Some(wanted) = wanted else {
+            continue;
+        };
+        let confirmed = find_agy_config_option(&current_config_options, category, fallback_ids)
+            .and_then(|opt| opt.get("currentValue"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(wanted));
+        if !confirmed {
+            return Err(session.terminate_and_classify(
+                FailureCode::ProcessFailed,
+                format!(
+                    "{} did not apply the selected {} ({wanted}).",
+                    spec.name, label
+                ),
             ));
         }
     }

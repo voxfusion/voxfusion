@@ -4,8 +4,10 @@
 use gpui_kit::{App, AppContext as _, Context, Entity, Global};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::backend::CommandProviderConfig;
 use crate::i18n::Locale;
 
 pub const DEFAULT_HOTKEY: &str = "LeftControl+LeftOption";
@@ -44,9 +46,9 @@ pub struct Settings {
     pub recording_sounds_enabled: bool,
     pub default_style: String,
     pub text_cleanup_enabled: bool,
-    pub command_mode_enabled: bool,
     pub command_hotkey: Option<String>,
     pub command_provider: Option<String>,
+    pub command_provider_configs: BTreeMap<String, CommandProviderConfig>,
     pub save_transcription_history: bool,
     pub onboarding_complete: bool,
     pub onboarding_step: u32,
@@ -66,9 +68,9 @@ impl Default for Settings {
             recording_sounds_enabled: false,
             default_style: "default".into(),
             text_cleanup_enabled: false,
-            command_mode_enabled: true,
             command_hotkey: Some(DEFAULT_COMMAND_HOTKEY.into()),
             command_provider: None,
+            command_provider_configs: BTreeMap::new(),
             save_transcription_history: true,
             onboarding_complete: false,
             onboarding_step: 1,
@@ -113,18 +115,53 @@ impl Settings {
                 .unwrap_or(defaults.hold_to_speak_hotkey),
         };
 
-        let command_hotkey = match stored.get("commandHotkey") {
-            None => defaults.command_hotkey,
-            Some(Value::Null) => None,
-            Some(Value::String(hotkey)) if hotkey.trim().is_empty() => None,
-            Some(value) => parse::<String>(Some(value))
-                .map(Some)
-                .unwrap_or(defaults.command_hotkey),
+        // Migrate legacy `commandModeEnabled: false` into an unset command
+        // hotkey now that Command Mode is controlled solely via Settings → Hotkeys.
+        let legacy_command_disabled = parse::<bool>(get("commandModeEnabled")) == Some(false);
+        let command_hotkey = if legacy_command_disabled {
+            None
+        } else {
+            match stored.get("commandHotkey") {
+                None => defaults.command_hotkey,
+                Some(Value::Null) => None,
+                Some(Value::String(hotkey)) if hotkey.trim().is_empty() => None,
+                Some(value) => parse::<String>(Some(value))
+                    .map(Some)
+                    .unwrap_or(defaults.command_hotkey),
+            }
         };
 
         let command_provider = parse::<String>(get("commandProvider"))
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty());
+
+        let command_provider_configs =
+            parse::<BTreeMap<String, CommandProviderConfig>>(get("commandProviderConfigs"))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(key, cfg)| {
+                    let key = key.trim().to_ascii_lowercase();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let clean = |v: Option<String>| {
+                        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    };
+                    let cleaned = CommandProviderConfig {
+                        model: clean(cfg.model),
+                        effort: clean(cfg.effort),
+                        speed: clean(cfg.speed),
+                    };
+                    if cleaned.model.is_none()
+                        && cleaned.effort.is_none()
+                        && cleaned.speed.is_none()
+                    {
+                        None
+                    } else {
+                        Some((key, cleaned))
+                    }
+                })
+                .collect();
 
         Settings {
             theme: parse(get("theme")).unwrap_or(defaults.theme),
@@ -141,10 +178,9 @@ impl Settings {
             default_style,
             text_cleanup_enabled: parse(get("textCleanupEnabled"))
                 .unwrap_or(defaults.text_cleanup_enabled),
-            command_mode_enabled: parse(get("commandModeEnabled"))
-                .unwrap_or(defaults.command_mode_enabled),
             command_hotkey,
             command_provider,
+            command_provider_configs,
             save_transcription_history: parse(get("saveTranscriptionHistory"))
                 .unwrap_or(defaults.save_transcription_history),
             onboarding_complete,
@@ -278,6 +314,9 @@ impl SettingsStore {
 
         let mut next_stored = self.stored.clone();
         let mut changed = false;
+        if next_stored.remove("commandModeEnabled").is_some() {
+            changed = true;
+        }
         for (key, value) in current {
             if next_stored.get(&key) != Some(&value) {
                 next_stored.insert(key, value);

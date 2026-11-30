@@ -134,15 +134,9 @@ impl SystemHotkey {
 
 /// The hotkeys in `settings`, with the default in place of one that neither
 /// backend can register. Hold-to-speak and Command Mode are optional and stay
-/// unset when cleared (or when Command Mode is disabled).
+/// unset when cleared.
 pub fn dictation_hotkeys(settings: &Settings) -> (String, Option<String>, Option<String>) {
-    let (toggle, hold, command) = crate::ui::hotkeys::resolve_effective_hotkeys(settings);
-    let command = if settings.command_mode_enabled {
-        command
-    } else {
-        None
-    };
-    (toggle, hold, command)
+    crate::ui::hotkeys::resolve_effective_hotkeys(settings)
 }
 
 /// What to do about the dictation hotkeys after something they depend on

@@ -453,6 +453,7 @@ impl Backend for NativeBackend {
     fn run_command(
         &self,
         provider_id: Option<String>,
+        provider_configs: std::collections::BTreeMap<String, crate::backend::CommandProviderConfig>,
         instruction: String,
         selected_text: Option<String>,
         app_name: Option<String>,
@@ -460,10 +461,12 @@ impl Backend for NativeBackend {
     ) -> CommandResult<CommandExecutionResult> {
         command_cli::run_command(
             provider_id.as_deref(),
+            &provider_configs,
             &instruction,
             selected_text.as_deref(),
             app_name.as_deref(),
             domain.as_deref(),
+            Some(&self.events),
         )
     }
 }

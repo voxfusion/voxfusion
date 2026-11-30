@@ -328,17 +328,15 @@ impl HotkeyRecorder {
                 effective_hold
                     .as_deref()
                     .is_some_and(|other| same_shortcut(&hotkey, other))
-                    || (settings.command_mode_enabled
-                        && effective_command
-                            .as_deref()
-                            .is_some_and(|other| same_shortcut(&hotkey, other)))
+                    || effective_command
+                        .as_deref()
+                        .is_some_and(|other| same_shortcut(&hotkey, other))
             }
             HotkeyKind::HoldToSpeak => {
                 same_shortcut(&hotkey, &effective_toggle)
-                    || (settings.command_mode_enabled
-                        && effective_command
-                            .as_deref()
-                            .is_some_and(|other| same_shortcut(&hotkey, other)))
+                    || effective_command
+                        .as_deref()
+                        .is_some_and(|other| same_shortcut(&hotkey, other))
             }
             HotkeyKind::Command => {
                 same_shortcut(&hotkey, &effective_toggle)

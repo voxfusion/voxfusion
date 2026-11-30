@@ -174,15 +174,12 @@ impl VoiceController {
     pub fn new(cx: &mut Context<Self>) -> Self {
         // A stored hotkey that cannot be registered is replaced for good.
         let (toggle, hold, command) = dictation_hotkeys(SettingsStore::get(cx));
-        let command_enabled = SettingsStore::get(cx).command_mode_enabled;
         SettingsStore::update(cx, {
             let (toggle, hold, command) = (toggle.clone(), hold.clone(), command.clone());
             move |settings| {
                 settings.hotkey = toggle;
                 settings.hold_to_speak_hotkey = hold;
-                if command_enabled {
-                    settings.command_hotkey = command;
-                }
+                settings.command_hotkey = command;
             }
         });
 
@@ -1400,14 +1397,24 @@ impl VoiceController {
         }
 
         if is_command {
-            let provider_id = cx.update(|cx| SettingsStore::get(cx).command_provider.clone());
+            let (provider_id, provider_configs) = cx.update(|cx| {
+                let s = SettingsStore::get(cx);
+                (s.command_provider.clone(), s.command_provider_configs.clone())
+            });
             let instruction = result.text.clone();
             let command_run = cx.update(|cx| {
                 let selected_text = selected_text.clone();
                 let app_name = target.app_name.clone();
                 let domain = target.domain.clone();
                 backend::call(cx, move |backend| {
-                    backend.run_command(provider_id, instruction, selected_text, app_name, domain)
+                    backend.run_command(
+                        provider_id,
+                        provider_configs,
+                        instruction,
+                        selected_text,
+                        app_name,
+                        domain,
+                    )
                 })
             });
 

@@ -146,8 +146,7 @@ pub fn same_shortcut(a: &str, b: &str) -> bool {
 /// Resolves the effective shortcuts for Hands-Free, Hold-to-Speak, and
 /// Command Mode using the exact same fallback rules as registration: invalid
 /// saved values fall back to their defaults, while empty optional triggers
-/// stay unset. `command` is always resolved regardless of
-/// `command_mode_enabled` so conflict checks and registration agree.
+/// stay unset.
 pub fn resolve_effective_hotkeys(
     settings: &crate::settings::Settings,
 ) -> (String, Option<String>, Option<String>) {
@@ -184,19 +183,6 @@ pub fn resolve_effective_hotkeys(
         });
 
     (toggle, hold, command)
-}
-
-/// Returns `true` when the effective Command Mode shortcut duplicates the
-/// effective Hands-Free or Hold-to-Speak shortcut and cannot be registered.
-pub fn command_hotkey_conflicts(settings: &crate::settings::Settings) -> bool {
-    let (toggle, hold, command) = resolve_effective_hotkeys(settings);
-    let Some(cmd) = command.as_deref() else {
-        return false;
-    };
-    if same_shortcut(cmd, &toggle) {
-        return true;
-    }
-    hold.as_deref().is_some_and(|hold| same_shortcut(cmd, hold))
 }
 
 /// The reason `hotkey` cannot be the hands-free hotkey, if any.

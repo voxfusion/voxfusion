@@ -152,6 +152,74 @@ pub enum CommandCliStatus {
     NotInstalled,
 }
 
+/// One reasoning / thinking effort level dynamically reported by a local AI CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandEffortOption {
+    /// Exact protocol value passed back to the CLI (e.g. `"low"`, `"medium"`, `"high"`).
+    pub id: String,
+    /// Human-readable label shown in the UI (e.g. `"Low"`, `"Extra"`).
+    pub name: String,
+}
+
+/// One non-standard speed / service tier dynamically reported by a local AI CLI
+/// (Standard speed is always the implicit `None` baseline).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSpeedOption {
+    /// Exact protocol value passed back to the CLI (e.g. `"priority"`, `"ultrafast"`, `"fast"`).
+    pub id: String,
+    /// Human-readable label from the CLI (e.g. `"Fast"`, `"Ultrafast"`).
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// When set, this tier is currently unavailable (e.g. Claude fast mode
+    /// cooldown) and cannot be selected or executed.
+    #[serde(default)]
+    pub disabled_reason: Option<String>,
+}
+
+/// One model dynamically advertised by a local AI CLI's native protocol
+/// (Claude `initialize`, Codex `app-server` `model/list`, or `agy acp` `session/new`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandModelInfo {
+    /// Exact model ID passed back to the CLI (e.g. `"gpt-6-luna"`, `"haiku"`, `"gemini-3.8-flash"`).
+    pub id: String,
+    /// Human-readable display name from the CLI.
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Reasoning/thinking effort levels supported by this model.
+    #[serde(default)]
+    pub effort_levels: Vec<CommandEffortOption>,
+    /// Optional non-standard speed tiers advertised by this model (`Standard` is implicit `None`).
+    #[serde(default)]
+    pub speed_tiers: Vec<CommandSpeedOption>,
+    /// Whether the CLI marked this model as its own default.
+    #[serde(default)]
+    pub cli_default: bool,
+}
+
+/// Per-provider Command Mode execution preferences persisted in `settings.json`.
+/// `None` for any field means use the Command Mode default (or Standard speed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandProviderConfig {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub speed: Option<String>,
+}
+
+impl CommandProviderConfig {
+    pub fn has_overrides(&self) -> bool {
+        self.model.is_some() || self.effort.is_some() || self.speed.is_some()
+    }
+}
+
 /// One local AI CLI provider (`claude`, `codex`, `agy`) discovered on the user's PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +232,141 @@ pub struct CommandProviderInfo {
     pub binary_path: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// Models, effort levels, and speed tiers dynamically discovered from this
+    /// CLI's native protocol when `status == CommandCliStatus::Ready`.
+    #[serde(default)]
+    pub models: Vec<CommandModelInfo>,
+    /// Recommended Command Mode default model ID chosen from `models`.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Recommended Command Mode default effort level ID for `default_model`.
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    /// Monotonic snapshot revision stamped under the catalog cache lock so
+    /// concurrent discovery refreshes and execution updates merge in order.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Picks Command Mode's fast, lightweight default `(model_id, effort_id)` from
+/// a provider's live model catalog:
+/// - Codex: first `luna` model with `low` effort.
+/// - Claude: first `haiku` model with `low` effort.
+/// - Antigravity: first `flash` model with `low` effort.
+/// Falls back to the CLI's own default model (or first model) and `low` effort
+/// (or first advertised effort level) whenever the preferred family isn't present.
+pub fn pick_command_mode_defaults(
+    provider_id: &str,
+    models: &[CommandModelInfo],
+) -> (Option<String>, Option<String>) {
+    if models.is_empty() {
+        return (None, None);
+    }
+
+    let preferred_needle = match provider_id {
+        "codex" => Some("luna"),
+        "claude" => Some("haiku"),
+        "agy" => Some("flash"),
+        _ => None,
+    };
+
+    let chosen = preferred_needle
+        .and_then(|needle| {
+            models.iter().find(|m| {
+                m.id.to_ascii_lowercase().contains(needle)
+                    || m.name.to_ascii_lowercase().contains(needle)
+            })
+        })
+        .or_else(|| models.iter().find(|m| m.cli_default))
+        .unwrap_or(&models[0]);
+
+    let effort = chosen
+        .effort_levels
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case("low"))
+        .or_else(|| chosen.effort_levels.first())
+        .map(|e| e.id.clone());
+
+    (Some(chosen.id.clone()), effort)
+}
+
+/// Resolves the effective `(model, effort, speed)` for `provider` given any
+/// user-saved overrides, clamping every value to what `provider.models`
+/// actually advertises. Shared by `CommandPage` and native execution so the UI
+/// and CLI invocation always agree.
+pub fn resolve_command_model_config(
+    provider: &CommandProviderInfo,
+    saved: Option<&CommandProviderConfig>,
+) -> CommandProviderConfig {
+    if provider.models.is_empty() {
+        return CommandProviderConfig::default();
+    }
+
+    let chosen_model = saved
+        .and_then(|cfg| cfg.model.as_deref())
+        .and_then(|wanted| {
+            provider
+                .models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(wanted))
+        })
+        .or_else(|| {
+            provider.default_model.as_deref().and_then(|def| {
+                provider
+                    .models
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(def))
+            })
+        })
+        .or_else(|| provider.models.iter().find(|m| m.cli_default))
+        .unwrap_or(&provider.models[0]);
+
+    let effort = if chosen_model.effort_levels.is_empty() {
+        None
+    } else {
+        saved
+            .and_then(|cfg| cfg.effort.as_deref())
+            .and_then(|wanted| {
+                chosen_model
+                    .effort_levels
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case(wanted))
+                    .map(|e| e.id.clone())
+            })
+            .or_else(|| {
+                chosen_model
+                    .effort_levels
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case("low"))
+                    .map(|e| e.id.clone())
+            })
+            .or_else(|| {
+                provider.default_effort.as_deref().and_then(|def| {
+                    chosen_model
+                        .effort_levels
+                        .iter()
+                        .find(|e| e.id.eq_ignore_ascii_case(def))
+                        .map(|e| e.id.clone())
+                })
+            })
+            .or_else(|| chosen_model.effort_levels.first().map(|e| e.id.clone()))
+    };
+
+    let speed = saved
+        .and_then(|cfg| cfg.speed.as_deref())
+        .and_then(|wanted| {
+            chosen_model
+                .speed_tiers
+                .iter()
+                .find(|s| s.disabled_reason.is_none() && s.id.eq_ignore_ascii_case(wanted))
+                .map(|s| s.id.clone())
+        });
+
+    CommandProviderConfig {
+        model: Some(chosen_model.id.clone()),
+        effort,
+        speed,
+    }
 }
 
 /// Resolves which provider should handle a Command Mode request.
@@ -479,6 +682,8 @@ pub enum AppEvent {
     TranscriptionCreated,
     /// Every transcription was deleted.
     TranscriptionsCleared,
+    /// A Command Mode CLI's readiness or discovered model catalog updated during execution.
+    CommandProviderUpdated(CommandProviderInfo),
     Navigate(String),
     SelectMicrophone(String),
     CheckForUpdates,
@@ -674,6 +879,7 @@ pub trait Backend: Send + Sync + 'static {
     fn run_command(
         &self,
         provider_id: Option<String>,
+        provider_configs: std::collections::BTreeMap<String, CommandProviderConfig>,
         instruction: String,
         selected_text: Option<String>,
         app_name: Option<String>,
