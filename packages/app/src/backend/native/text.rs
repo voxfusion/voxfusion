@@ -1600,7 +1600,24 @@ mod macos {
             Ok(()) => Ok(CommandPasteOutcome::Pasted),
             Err(err) => {
                 log::warn!(target: "command", "command_paste_fallback reason=paste_text_failed error={err}");
-                Ok(CommandPasteOutcome::Unavailable)
+                // Tier 3: Fall back to direct Unicode typing (`enigo`) without
+                // touching the clipboard — the exact same fallback regular
+                // dictation uses when the clipboard holds a screenshot, Finder
+                // file, or large/lazy item that cannot be snapshotted.
+                if !frontmost_app_and_pid().is_some_and(|(app, pid)| {
+                    pid == expected_pid
+                        && expected_target.app_id.as_deref() == Some(app.bundle_id.as_str())
+                }) {
+                    log::warn!(target: "command", "command_paste_skipped reason=frontmost_changed_before_enigo");
+                    return Ok(CommandPasteOutcome::TargetChanged);
+                }
+                match super::type_via_enigo(text) {
+                    Ok(()) => Ok(CommandPasteOutcome::Pasted),
+                    Err(enigo_err) => {
+                        log::warn!(target: "command", "command_paste_fallback reason=type_via_enigo_failed error={enigo_err}");
+                        Ok(CommandPasteOutcome::Unavailable)
+                    }
+                }
             }
         }
     }

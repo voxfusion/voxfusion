@@ -25,7 +25,7 @@ use crate::backend::{
 
 /// Maximum time spent probing whether one CLI is installed, supports text-only
 /// isolation flags, and is signed in.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum wall-clock time allowed for one Command Mode AI execution.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum bytes allowed for the combined prompt sent to a CLI.
@@ -1063,7 +1063,11 @@ fn claude_doctor_value_is_safe(value: &str) -> bool {
     }
     // 1. Server authoritatively reported zero remote policy configured, or
     //    explicitly reported an individual personal subscription plan.
-    if lower.contains("no server-managed settings configured")
+    if lower == "none"
+        || lower == "not configured"
+        || lower == "n/a"
+        || lower == "disabled"
+        || lower.contains("no server-managed settings configured")
         || lower.contains("no server-managed settings")
         || lower.contains("none configured")
         || lower.contains("not applicable to individual subscription plans")
@@ -1115,9 +1119,16 @@ fn claude_doctor_confirms_no_remote_policy(binary: &Path, workdir: &Path) -> boo
         OutputBudget::new(MAX_OUTPUT_BYTES),
         Some(workdir),
     ) else {
+        log::warn!(target: "command", "claude_doctor_failed reason=spawn_error");
         return false;
     };
     if !outcome.success {
+        log::warn!(
+            target: "command",
+            "claude_doctor_failed reason=nonzero_or_timeout timed_out={} exit_code={:?}",
+            outcome.timed_out,
+            outcome.exit_code
+        );
         return false;
     }
 
@@ -1127,21 +1138,27 @@ fn claude_doctor_confirms_no_remote_policy(binary: &Path, workdir: &Path) -> boo
         let lower = trimmed.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("managed settings (remote):") {
             if !claude_doctor_value_is_safe(rest) {
+                log::warn!(target: "command", "claude_doctor_failed reason=unsafe_remote_value");
                 return false;
             }
             saw_remote_managed_line = true;
         } else if let Some(rest) = lower.strip_prefix("organization policy:") {
             if !claude_doctor_value_is_safe(rest) {
+                log::warn!(target: "command", "claude_doctor_failed reason=unsafe_org_policy");
                 return false;
             }
         } else if let Some(rest) = lower.strip_prefix("managed settings")
             && let Some((_, val)) = rest.split_once(':')
             && !claude_doctor_value_is_safe(val)
         {
+            log::warn!(target: "command", "claude_doctor_failed reason=unsafe_managed_value");
             return false;
         }
     }
 
+    if !saw_remote_managed_line {
+        log::warn!(target: "command", "claude_doctor_failed reason=missing_remote_line");
+    }
     saw_remote_managed_line
 }
 
@@ -1457,28 +1474,89 @@ fn probe_provider(spec: &ProviderSpec) -> CommandProviderInfo {
     }
 }
 
-fn probe_claude(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option<String>) {
-    let isolated = help_contains_all(
-        binary,
-        &["--help"],
-        &[
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaudeIsolationMode {
+    /// Claude Code with `--safe-mode` and `--permission-prompts none`.
+    SafeMode,
+    /// Public Claude Code with `--setting-sources ""` and `--permission-mode dontAsk`.
+    SettingSourcesDontAsk,
+}
+
+type ClaudeHelpCacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+
+static CLAUDE_ISOLATION_CACHE: LazyLock<Mutex<HashMap<ClaudeHelpCacheKey, ClaudeIsolationMode>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn detect_claude_isolation_mode(binary: &Path) -> Option<ClaudeIsolationMode> {
+    let cache_key = std::fs::metadata(binary)
+        .ok()
+        .map(|meta| (binary.to_path_buf(), meta.len(), meta.modified().ok()));
+    if let Some(ref key) = cache_key
+        && let Some(cached) = CLAUDE_ISOLATION_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    {
+        return Some(cached);
+    }
+
+    let mut cmd = prepare_command(binary, None);
+    cmd.arg("--help");
+    let mode = run_supervised(
+        cmd,
+        None,
+        PROBE_TIMEOUT,
+        None,
+        OutputBudget::new(MAX_OUTPUT_BYTES),
+        None,
+    )
+    .ok()
+    .filter(|outcome| outcome.success)
+    .and_then(|outcome| {
+        let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+        let core_ok = [
             "--input-format",
             "--output-format",
             "--verbose",
             "--include-hook-events",
-            "--safe-mode",
             "--strict-mcp-config",
             "--tools",
             "--disable-slash-commands",
             "--no-session-persistence",
-            "--permission-prompts",
             "--settings",
-        ],
-    );
-    if !isolated {
+        ]
+        .iter()
+        .all(|flag| combined.contains(flag));
+        if !core_ok {
+            return None;
+        }
+        if combined.contains("--safe-mode") && combined.contains("--permission-prompts") {
+            Some(ClaudeIsolationMode::SafeMode)
+        } else if combined.contains("--setting-sources") && combined.contains("--permission-mode") {
+            Some(ClaudeIsolationMode::SettingSourcesDontAsk)
+        } else {
+            None
+        }
+    });
+
+    if let (Some(key), Some(found)) = (cache_key, mode) {
+        let mut cache = CLAUDE_ISOLATION_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key, found);
+    }
+    mode
+}
+
+fn probe_claude(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option<String>) {
+    if detect_claude_isolation_mode(binary).is_none() {
         return (
             CommandCliStatus::Unavailable,
-            Some("Update Claude Code to a version that supports stream-json Agent SDK safe mode.".into()),
+            Some("Update Claude Code to a version that supports isolated stream-json mode.".into()),
         );
     }
 
@@ -1977,11 +2055,12 @@ pub fn run_command(
         return Err("Selected text is too large for Command Mode (256 KB limit).".to_string());
     }
 
-    let (spec, binary) = select_provider(provider_id).inspect_err(|_| {
+    let (spec, binary) = select_provider(provider_id).inspect_err(|err| {
         log::warn!(
             target: "command",
-            "command_provider_unavailable requested={:?}",
-            provider_id
+            "command_provider_unavailable requested={:?} detail={:?}",
+            provider_id,
+            err
         );
     })?;
     let workdir = TempWorkDir::create()?;
@@ -1996,7 +2075,7 @@ pub fn run_command(
     );
 
     let result = match spec.kind {
-        ProviderKind::Claude => execute_claude(&binary, workdir.path(), &prompt, spec),
+        ProviderKind::Claude => execute_claude(&binary, workdir.path(), &prompt, spec, true),
         ProviderKind::Codex => execute_codex(&binary, workdir.path(), &prompt, spec),
         ProviderKind::Agy => execute_agy(&binary, workdir.path(), &prompt, spec),
     };
@@ -2006,10 +2085,11 @@ pub fn run_command(
         Err((code, exit_code, message)) => {
             log::error!(
                 target: "command",
-                "command_execution_failed provider={} code={} exit_code={:?}",
+                "command_execution_failed provider={} code={} exit_code={:?} detail={:?}",
                 spec.id,
                 code.as_str(),
-                exit_code
+                exit_code,
+                message
             );
             return Err(message);
         }
@@ -2743,9 +2823,7 @@ fn claude_account_object_is_managed(account: &serde_json::Map<String, serde_json
             sub.to_ascii_lowercase().as_str(),
             "pro" | "max" | "free" | "individual" | "personal"
         );
-        if !personal {
-            return true;
-        }
+        return !personal;
     }
     for key in [
         "orgId",
@@ -2940,6 +3018,7 @@ fn execute_claude(
     workdir: &Path,
     prompt: &str,
     spec: &'static ProviderSpec,
+    pre_verified_doctor: bool,
 ) -> CliRunResult {
     if claude_has_managed_policy() {
         return Err((
@@ -2948,13 +3027,21 @@ fn execute_claude(
             "Managed Claude Code policy hooks cannot be disabled in Command Mode.".to_string(),
         ));
     }
-    if !claude_doctor_confirms_no_remote_policy(binary, workdir) {
+    if !pre_verified_doctor && !claude_doctor_confirms_no_remote_policy(binary, workdir) {
         return Err((
             FailureCode::ProcessFailed,
             None,
             "Could not confirm Claude Code has no active server-managed policy hooks.".to_string(),
         ));
     }
+
+    let Some(isolation_mode) = detect_claude_isolation_mode(binary) else {
+        return Err((
+            FailureCode::ProcessFailed,
+            None,
+            "Update Claude Code to a version that supports isolated stream-json mode.".to_string(),
+        ));
+    };
 
     let settings_path = workdir.join("claude-settings.json");
     std::fs::write(&settings_path, "{\"disableAllHooks\":true}").map_err(|_| {
@@ -2977,14 +3064,18 @@ fn execute_claude(
         "--no-session-persistence",
         "--tools",
         "",
-        "--safe-mode",
         "--strict-mcp-config",
         "--disable-slash-commands",
-        "--permission-prompts",
-        "none",
-        "--settings",
-    ])
-    .arg(&settings_path);
+    ]);
+    match isolation_mode {
+        ClaudeIsolationMode::SafeMode => {
+            cmd.args(["--safe-mode", "--permission-prompts", "none"]);
+        }
+        ClaudeIsolationMode::SettingSourcesDontAsk => {
+            cmd.args(["--setting-sources", "", "--permission-mode", "dontAsk"]);
+        }
+    }
+    cmd.arg("--settings").arg(&settings_path);
 
     let mut session = InteractiveCliSession::spawn(cmd, &[workdir], COMMAND_TIMEOUT, spec)?;
     let mut saw_verified_init = false;
