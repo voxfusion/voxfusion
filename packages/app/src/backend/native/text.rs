@@ -986,11 +986,6 @@ mod macos {
             attribute: CFStringRef,
             value: *const c_void,
         ) -> i32;
-        fn AXUIElementIsAttributeSettable(
-            element: *const c_void,
-            attribute: CFStringRef,
-            settable: *mut u8,
-        ) -> i32;
         fn AXUIElementCopyParameterizedAttributeValue(
             element: *const c_void,
             parameterized_attribute: CFStringRef,
@@ -1473,19 +1468,20 @@ mod macos {
     ///
     /// 1. Validates Accessibility trust, Secure Event Input, and target identity
     ///    (same app, PID, window, and browser URL when captured).
-    /// 2. Tries zero-clipboard `AXUIElementSetAttributeValue("AXSelectedText")`
-    ///    on native controls where `AXSelectedText` is settable.
-    /// 3. Falls back to `paste_text` (clipboard snapshot + layout-aware `Cmd+V`
-    ///    + clipboard restore) for browsers, Electron/Chromium apps, VS Code,
-    ///    Slack, terminals (single-line only), and any app whose focused element
-    ///    does not support direct `AXSelectedText` writes.
+    /// 2. Blocks multiline pastes into known terminal emulators so AI output
+    ///    cannot accidentally execute shell lines.
+    /// 3. Inserts via `paste_text` (clipboard snapshot + layout-aware `Cmd+V`
+    ///    + clipboard restore) and falls back to direct Unicode typing (`enigo`)
+    ///    when the clipboard cannot be snapshotted — the exact same insertion
+    ///    pipeline regular dictation uses. We deliberately avoid writing
+    ///    `AXSelectedText` directly because Electron/Chromium/WebKit rich
+    ///    editors (T3 Code, VS Code, Slack, Notion, browsers) report
+    ///    `AXSelectedText` as settable and return `kAXErrorSuccess` while
+    ///    silently discarding the edit.
     pub fn paste_command_output(
         text: &str,
         expected_target: &TargetIdentity,
     ) -> Result<CommandPasteOutcome, String> {
-        use core_foundation::base::TCFType as _;
-        use core_foundation::string::CFString;
-
         if text.is_empty() {
             return Ok(CommandPasteOutcome::Pasted);
         }
@@ -1506,19 +1502,17 @@ mod macos {
             return Ok(CommandPasteOutcome::TargetChanged);
         }
 
-        let is_browser = expected_target
-            .app_id
-            .as_deref()
-            .is_some_and(crate::backend::native::browser::is_known_browser);
         let check_browser_url =
             expected_target.domain.is_some() || expected_target.document_hash.is_some();
         let current = current_target_identity(check_browser_url);
         if !expected_target.matches(&current) {
             log::warn!(
                 target: "command",
-                "command_paste_skipped reason=target_changed expected_app={:?} current_app={:?}",
+                "command_paste_skipped reason=target_changed expected_app={:?} current_app={:?} expected_win={:?} current_win={:?}",
                 expected_target.app_id,
-                current.app_id
+                current.app_id,
+                expected_target.window_id,
+                current.window_id
             );
             return Ok(CommandPasteOutcome::TargetChanged);
         }
@@ -1527,57 +1521,6 @@ mod macos {
             return Ok(CommandPasteOutcome::TargetChanged);
         };
 
-        // Tier 1: Direct zero-clipboard `AXSelectedText` replacement for native
-        // editable Cocoa controls where the exact AX element is settable.
-        if !is_browser && expected_target.element_hash.is_some() {
-            unsafe {
-                let app_elem = AXUIElementCreateApplication(expected_pid);
-                if !app_elem.is_null() {
-                    let focused_attr = CFString::from_static_string("AXFocusedUIElement");
-                    let mut focused: *const c_void = std::ptr::null();
-                    let err = AXUIElementCopyAttributeValue(
-                        app_elem,
-                        focused_attr.as_concrete_TypeRef(),
-                        &mut focused,
-                    );
-                    CFRelease(app_elem);
-
-                    if err == 0 && !focused.is_null() {
-                        let element_hash = Some(CFHash(focused) as u64);
-                        if expected_target.element_hash == element_hash {
-                            let selected_attr = CFString::from_static_string("AXSelectedText");
-                            let mut settable: u8 = 0;
-                            let settable_err = AXUIElementIsAttributeSettable(
-                                focused,
-                                selected_attr.as_concrete_TypeRef(),
-                                &mut settable,
-                            );
-                            if settable_err == 0 && settable != 0 {
-                                let cf_text = CFString::new(text);
-                                let set_err = AXUIElementSetAttributeValue(
-                                    focused,
-                                    selected_attr.as_concrete_TypeRef(),
-                                    cf_text.as_concrete_TypeRef().cast(),
-                                );
-                                CFRelease(focused);
-                                if set_err == 0 {
-                                    return Ok(CommandPasteOutcome::Pasted);
-                                }
-                            } else {
-                                CFRelease(focused);
-                            }
-                        } else {
-                            CFRelease(focused);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Tier 2: Universal macOS paste (`Cmd+V` with clipboard snapshot &
-        // restore) — the same mechanism regular dictation uses so Command Mode
-        // works across browsers, Electron/VS Code/Slack/T3 Code, Notes, and
-        // terminals (single-line only in terminals).
         if expected_target
             .app_id
             .as_deref()
@@ -1597,13 +1540,12 @@ mod macos {
         }
 
         match paste_text(text) {
-            Ok(()) => Ok(CommandPasteOutcome::Pasted),
+            Ok(()) => {
+                log::info!(target: "command", "command_paste_ok method=cmd_v");
+                Ok(CommandPasteOutcome::Pasted)
+            }
             Err(err) => {
                 log::warn!(target: "command", "command_paste_fallback reason=paste_text_failed error={err}");
-                // Tier 3: Fall back to direct Unicode typing (`enigo`) without
-                // touching the clipboard — the exact same fallback regular
-                // dictation uses when the clipboard holds a screenshot, Finder
-                // file, or large/lazy item that cannot be snapshotted.
                 if !frontmost_app_and_pid().is_some_and(|(app, pid)| {
                     pid == expected_pid
                         && expected_target.app_id.as_deref() == Some(app.bundle_id.as_str())
@@ -1612,7 +1554,10 @@ mod macos {
                     return Ok(CommandPasteOutcome::TargetChanged);
                 }
                 match super::type_via_enigo(text) {
-                    Ok(()) => Ok(CommandPasteOutcome::Pasted),
+                    Ok(()) => {
+                        log::info!(target: "command", "command_paste_ok method=enigo");
+                        Ok(CommandPasteOutcome::Pasted)
+                    }
                     Err(enigo_err) => {
                         log::warn!(target: "command", "command_paste_fallback reason=type_via_enigo_failed error={enigo_err}");
                         Ok(CommandPasteOutcome::Unavailable)
