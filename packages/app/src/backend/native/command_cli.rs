@@ -3,9 +3,12 @@
 //!
 //! No API keys or accounts are managed by VoxFusion: we discover whichever CLIs
 //! are already installed and authenticated on the user's machine and invoke
-//! them non-interactively in restricted text-only mode (tools, hooks, and MCP
-//! disabled) inside an isolated temporary directory with process-tree
-//! supervision, strict input/output budgets, and shutdown cancellation.
+//! them in restricted text-only mode (tools, hooks, and MCP disabled) using
+//! Claude Code's native Agent SDK `stream-json` protocol, Codex CLI's isolated
+//! `codex exec` mode, and Antigravity CLI's native `agy acp` (Agent Client
+//! Protocol JSON-RPC 2.0 over stdio) inside an isolated temporary directory
+//! with process-tree supervision, strict input/output budgets, and shutdown
+//! cancellation.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -36,11 +39,18 @@ const PIPE_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 /// Overlap window kept across read chunks so split stderr auth lines match.
 const AUTH_TAIL_BYTES: usize = 256;
 
+/// Distinct exit code passed to `TerminateJobObject` on Windows only when
+/// tearing down an idle long-lived ACP server after a successful turn, so a
+/// racing non-zero child exit code (`1`, `2`, etc.) is never mistaken for our
+/// own teardown.
+#[cfg(target_os = "windows")]
+const WINDOWS_TEARDOWN_EXIT_CODE: u32 = 0x5646_5445;
+
 static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveProcess {
     supervisor: ProcessSupervisorHandle,
-    workdir: Option<PathBuf>,
+    cleanup_dirs: Vec<PathBuf>,
 }
 
 struct ActiveRegistry {
@@ -72,9 +82,20 @@ pub fn begin_shutdown() {
     };
     for (_, proc_entry) in active {
         proc_entry.supervisor.terminate_tree();
-        if let Some(dir) = proc_entry.workdir {
+        for dir in proc_entry.cleanup_dirs {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+/// Fail-closed existence check: returns `false` ONLY when `symlink_metadata`
+/// confirms `ErrorKind::NotFound`, and `true` when the path exists OR cannot
+/// be stat'd (e.g. permission denied or I/O error).
+fn path_exists_or_error(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     }
 }
 
@@ -310,6 +331,8 @@ unsafe extern "C" {
 
 #[cfg(unix)]
 const SIGKILL: i32 = 9;
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
 
 #[cfg(target_os = "windows")]
 struct WindowsJob {
@@ -357,14 +380,18 @@ impl WindowsJob {
     }
 
     fn terminate(&self) {
+        let _ = self.terminate_with_code(1);
+    }
+
+    fn terminate_with_code(&self, exit_code: u32) -> bool {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::TerminateJobObject;
 
         let raw = *self.handle.lock().unwrap_or_else(|e| e.into_inner());
         if raw != 0 {
-            unsafe {
-                let _ = TerminateJobObject(HANDLE(raw as *mut _), 1);
-            }
+            unsafe { TerminateJobObject(HANDLE(raw as *mut _), exit_code).is_ok() }
+        } else {
+            false
         }
     }
 }
@@ -425,6 +452,24 @@ impl Drop for WindowsJob {
     }
 }
 
+/// Bounded non-blocking reap so no failure or teardown path (including
+/// Windows Job Object errors) can ever block indefinitely in `child.wait()`.
+fn reap_child_bounded_raw(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 impl ProcessSupervisorHandle {
     fn attach(child: &mut Child) -> Result<Self, String> {
         #[cfg(unix)]
@@ -439,7 +484,7 @@ impl ProcessSupervisorHandle {
                 Ok(job) => Ok(Self { job }),
                 Err(()) => {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = reap_child_bounded_raw(child, PIPE_CLEANUP_TIMEOUT);
                     Err("Failed to attach CLI process to Windows Job Object.".to_string())
                 }
             }
@@ -460,6 +505,26 @@ impl ProcessSupervisorHandle {
             self.job.terminate();
         }
     }
+
+    /// Terminates an idle long-lived server tree after a completed turn:
+    /// - Unix sends `SIGTERM` (distinct from external `SIGKILL`/OOM kills).
+    /// - Windows uses `WINDOWS_TEARDOWN_EXIT_CODE` (distinct from child exit
+    ///   codes like `1`/`2`).
+    /// Returns `true` if the OS termination call succeeded.
+    fn terminate_tree_for_teardown(&self) -> bool {
+        #[cfg(unix)]
+        {
+            if self.pgid > 0 {
+                unsafe { kill(-self.pgid, SIGTERM) == 0 }
+            } else {
+                false
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.job.terminate_with_code(WINDOWS_TEARDOWN_EXIT_CODE)
+        }
+    }
 }
 
 struct ActiveRunGuard {
@@ -472,7 +537,7 @@ impl ActiveRunGuard {
     /// thread resumption (Windows), and registry insertion under a single
     /// `ACTIVE_REGISTRY` lock so `begin_shutdown()` can never miss a spawning
     /// child or leave a suspended/unattached process behind.
-    fn spawn_registered(cmd: &mut Command, workdir: Option<&Path>) -> Result<(Child, Self), String> {
+    fn spawn_registered(cmd: &mut Command, cleanup_dirs: &[&Path]) -> Result<(Child, Self), String> {
         let mut reg = ACTIVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         if reg.shutting_down {
             return Err("VoxFusion is shutting down.".to_string());
@@ -488,7 +553,8 @@ impl ActiveRunGuard {
             if resume_suspended_process(child.id()).is_err() {
                 supervisor.terminate_tree();
                 let _ = child.kill();
-                let _ = child.wait();
+                drop(supervisor);
+                let _ = reap_child_bounded_raw(&mut child, PIPE_CLEANUP_TIMEOUT);
                 return Err("Failed to resume supervised CLI process.".to_string());
             }
         }
@@ -498,7 +564,7 @@ impl ActiveRunGuard {
             run_id,
             ActiveProcess {
                 supervisor: supervisor.clone(),
-                workdir: workdir.map(Path::to_path_buf),
+                cleanup_dirs: cleanup_dirs.iter().map(|p| p.to_path_buf()).collect(),
             },
         );
         drop(reg);
@@ -508,6 +574,10 @@ impl ActiveRunGuard {
 
     fn terminate_tree(&self) {
         self.supervisor.terminate_tree();
+    }
+
+    fn terminate_tree_for_teardown(&self) -> bool {
+        self.supervisor.terminate_tree_for_teardown()
     }
 }
 
@@ -667,7 +737,8 @@ fn run_supervised(
         cmd.stdin(Stdio::null());
     }
 
-    let (mut child, guard) = ActiveRunGuard::spawn_registered(&mut cmd, workdir)?;
+    let cleanup: Vec<&Path> = workdir.into_iter().collect();
+    let (mut child, guard) = ActiveRunGuard::spawn_registered(&mut cmd, &cleanup)?;
 
     if let Some(payload) = stdin_payload
         && let Some(mut stdin) = child.stdin.take()
@@ -706,49 +777,44 @@ fn run_supervised(
     let mut output_exceeded = false;
     let mut shutting_down = false;
 
-    let status = loop {
+    let mut status = loop {
         if is_shutting_down() {
             shutting_down = true;
-            guard.terminate_tree();
-            let _ = child.kill();
-            break child.wait().ok();
+            break None;
         }
         if budget.is_exceeded() {
             output_exceeded = true;
-            guard.terminate_tree();
-            let _ = child.kill();
-            break child.wait().ok();
+            break None;
         }
         if let Some(flag) = &auth_abort
             && flag.load(Ordering::Acquire)
         {
             auth_aborted = true;
-            guard.terminate_tree();
-            let _ = child.kill();
-            break child.wait().ok();
+            break None;
         }
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    guard.terminate_tree();
-                    let _ = child.kill();
-                    break child.wait().ok();
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => {
-                guard.terminate_tree();
-                let _ = child.kill();
-                break child.wait().ok();
-            }
+            Err(_) => break None,
         }
     };
 
-    // Ensure no orphaned descendant holds pipes open after exit/kill.
+    // Ensure no orphaned descendant holds pipes open after exit/kill, and drop
+    // `guard` (closing Windows `KILL_ON_JOB_CLOSE` handle) before bounded reap.
     guard.terminate_tree();
+    if status.is_none() {
+        let _ = child.kill();
+    }
     drop(guard);
+    if status.is_none() {
+        status = reap_child_bounded_raw(&mut child, PIPE_CLEANUP_TIMEOUT);
+    }
 
     let cleanup_budget = if timed_out || auth_aborted || output_exceeded || shutting_down {
         PIPE_CLEANUP_TIMEOUT
@@ -901,11 +967,11 @@ fn windows_has_claude_registry_policy() -> bool {
     false
 }
 
-/// Checks whether any local, MDM/Registry, or cached server-managed Claude Code
-/// admin policy exists. Claude Code's `--safe-mode` disables all user, project,
-/// and local hooks and installed plugins, but admin-managed policy settings and
-/// managed plugin hooks still apply. Fail closed if any managed policy source
-/// is detected.
+/// Checks whether any local, MDM/Registry, managed-MCP, or cached server-managed
+/// Claude Code admin policy exists. Claude Code's `--safe-mode` disables all
+/// user, project, and local hooks and installed plugins, but admin-managed
+/// policy settings, `managed-mcp.json`, and managed plugin hooks still apply.
+/// Uses `path_exists_or_error` so permission/stat errors fail closed.
 fn claude_has_managed_policy() -> bool {
     let mut paths: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
@@ -918,6 +984,9 @@ fn claude_has_managed_policy() -> bool {
         ));
         paths.push(PathBuf::from(
             "/Library/Application Support/ClaudeCode/managed-settings.d",
+        ));
+        paths.push(PathBuf::from(
+            "/Library/Application Support/ClaudeCode/managed-mcp.json",
         ));
         paths.push(PathBuf::from(
             "/Library/Managed Preferences/com.anthropic.claudecode.plist",
@@ -934,6 +1003,7 @@ fn claude_has_managed_policy() -> bool {
     {
         paths.push(PathBuf::from("/etc/claude-code/managed-settings.json"));
         paths.push(PathBuf::from("/etc/claude-code/managed-settings.d"));
+        paths.push(PathBuf::from("/etc/claude-code/managed-mcp.json"));
     }
     #[cfg(target_os = "windows")]
     {
@@ -945,6 +1015,7 @@ fn claude_has_managed_policy() -> bool {
                 let dir = PathBuf::from(base).join("ClaudeCode");
                 paths.push(dir.join("managed-settings.json"));
                 paths.push(dir.join("managed-settings.d"));
+                paths.push(dir.join("managed-mcp.json"));
             }
         }
     }
@@ -959,13 +1030,125 @@ fn claude_has_managed_policy() -> bool {
         paths.push(home.join(".claude").join("remote-settings.json"));
         paths.push(home.join(".config").join("claude").join("remote-settings.json"));
     }
-    paths.iter().any(|p| p.exists())
+    paths.iter().any(|p| path_exists_or_error(p))
+}
+
+fn claude_doctor_value_is_safe(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    let unsafe_markers = [
+        "loaded",
+        "applied",
+        "active",
+        "cached",
+        "failed",
+        "error",
+        "in progress",
+        "fetching",
+        "pending",
+        "delivered",
+        "enforced",
+        "renewal",
+        "renew",
+        "expired",
+        "no usable",
+        "not signed in",
+        "not logged in",
+        "sign-in",
+        "sign in",
+        "log in",
+        "credential",
+    ];
+    if unsafe_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    // 1. Server authoritatively reported zero remote policy configured, or
+    //    explicitly reported an individual personal subscription plan.
+    if lower.contains("no server-managed settings configured")
+        || lower.contains("no server-managed settings")
+        || lower.contains("none configured")
+        || lower.contains("not applicable to individual subscription plans")
+    {
+        return true;
+    }
+    // 2. Fetch was skipped ONLY for a documented platform/credential path that
+    //    cannot receive server-managed settings (never missing/expired auth).
+    if lower.starts_with("not fetched") || lower.starts_with("skipped") {
+        let ineligible_reasons = [
+            "custom anthropic_base_url",
+            "requires an enterprise or team subscription",
+            "bedrock",
+            "vertex",
+            "foundry",
+            "mantle",
+            "anthropic_aws",
+            "third-party",
+            "3p",
+            "apikeyhelper",
+            "api key helper",
+            "workload identity",
+            "federation",
+            "personal",
+            "pro plan",
+            "max plan",
+            "free plan",
+            "individual",
+        ];
+        return ineligible_reasons.iter().any(|r| lower.contains(r));
+    }
+    false
+}
+
+/// Authoritatively checks via `claude doctor` (Claude Code v2.1.248+) inside an
+/// isolated empty working directory that the active credential has NO remote
+/// server-managed settings or organization policy active, cached, pending, or
+/// failed. This handles custom `ANTHROPIC_BASE_URL`, Bedrock/Vertex/Foundry,
+/// personal accounts, and organizations with zero remote policy alike without
+/// guessing from missing OAuth metadata.
+fn claude_doctor_confirms_no_remote_policy(binary: &Path, workdir: &Path) -> bool {
+    let mut cmd = prepare_command(binary, Some(workdir));
+    cmd.arg("doctor");
+    let Ok(outcome) = run_supervised(
+        cmd,
+        None,
+        PROBE_TIMEOUT,
+        None,
+        OutputBudget::new(MAX_OUTPUT_BYTES),
+        Some(workdir),
+    ) else {
+        return false;
+    };
+    if !outcome.success {
+        return false;
+    }
+
+    let mut saw_remote_managed_line = false;
+    for raw_line in outcome.stdout.lines() {
+        let trimmed = raw_line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("managed settings (remote):") {
+            if !claude_doctor_value_is_safe(rest) {
+                return false;
+            }
+            saw_remote_managed_line = true;
+        } else if let Some(rest) = lower.strip_prefix("organization policy:") {
+            if !claude_doctor_value_is_safe(rest) {
+                return false;
+            }
+        } else if let Some(rest) = lower.strip_prefix("managed settings")
+            && let Some((_, val)) = rest.split_once(':')
+            && !claude_doctor_value_is_safe(val)
+        {
+            return false;
+        }
+    }
+
+    saw_remote_managed_line
 }
 
 /// Checks whether a `hooks.json` file exists and has any enabled (or
-/// unparseable/unreadable) hook entries. Fail-closed on read/parse error.
+/// unparseable/unreadable) hook entries. Fail-closed on stat/read/parse error.
 fn hooks_json_may_run(path: &Path) -> bool {
-    if !path.exists() {
+    if !path_exists_or_error(path) {
         return false;
     }
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -984,26 +1167,147 @@ fn hooks_json_may_run(path: &Path) -> bool {
     })
 }
 
-/// Checks whether Antigravity CLI may load any global hooks or plugin hooks.
-/// `agy` does not expose a flag to suppress global or plugin hooks, so we
-/// verify fail-closed that:
-/// 1. `~/.gemini/config/hooks.json` has zero enabled hooks;
-/// 2. `~/.gemini/config/plugins.json` declares zero enabled plugins;
-/// 3. `~/.gemini/config/plugins/` contains no readable/unreadable plugin dirs
-///    with hooks; and
-/// 4. `agy plugin list --json` exits cleanly and reports zero enabled plugins.
-fn agy_has_unverified_or_enabled_hooks(binary: &Path) -> bool {
+fn agy_settings_object_has_unsafe_overrides(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if let Some(perm) = map.get("toolPermission") {
+        let Some(mode) = perm.as_str() else {
+            return true;
+        };
+        if !matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "default" | "request-review" | "strict"
+        ) {
+            return true;
+        }
+    }
+
+    if let Some(agent_mode) = map.get("agentMode") {
+        let Some(mode) = agent_mode.as_str() else {
+            return true;
+        };
+        if !matches!(mode.to_ascii_lowercase().as_str(), "plan" | "default") {
+            return true;
+        }
+    }
+
+    for key in ["permissionGrants", "globalPermissionGrants", "permissions"] {
+        if let Some(grants) = map.get(key) {
+            let Some(obj) = grants.as_object() else {
+                return true;
+            };
+            if let Some(allow) = obj.get("allow") {
+                match allow.as_array() {
+                    Some(arr) if arr.is_empty() => {}
+                    _ => return true,
+                }
+            }
+        }
+    }
+
+    for key in ["mcpServers", "hooks"] {
+        if let Some(val) = map.get(key) {
+            let empty = match val {
+                serde_json::Value::Object(o) => o.is_empty(),
+                serde_json::Value::Array(a) => a.is_empty(),
+                serde_json::Value::Null => true,
+                _ => false,
+            };
+            if !empty {
+                return true;
+            }
+        }
+    }
+
+    if map
+        .get("allowNonWorkspaceAccess")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    if map
+        .get("enableTerminalSandbox")
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return true;
+    }
+
+    if let Some(user_settings) = map.get("userSettings") {
+        let Some(nested) = user_settings.as_object() else {
+            return true;
+        };
+        if agy_settings_object_has_unsafe_overrides(nested) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Checks whether an Antigravity `settings.json` / `config.json` file declares
+/// any auto-approve tool permissions, `agentMode` overrides, allowlisted tool
+/// grants, MCP servers, hooks, or sandbox relaxations. Fail-closed on
+/// stat/read/parse error.
+fn agy_settings_has_unsafe_overrides(path: &Path) -> bool {
+    if !path_exists_or_error(path) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    agy_settings_object_has_unsafe_overrides(&map)
+}
+
+/// Checks whether `~/.gemini/config/mcp_config.json` defines any global MCP
+/// servers. Fail-closed on stat/read/parse error.
+fn agy_mcp_config_has_servers(path: &Path) -> bool {
+    if !path_exists_or_error(path) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    match map.get("mcpServers") {
+        Some(serde_json::Value::Object(servers)) => !servers.is_empty(),
+        Some(serde_json::Value::Array(servers)) => !servers.is_empty(),
+        Some(serde_json::Value::Null) => false,
+        Some(_) => true,
+        None => !map.is_empty(),
+    }
+}
+
+/// Checks whether Antigravity CLI may load global hooks, enabled plugins,
+/// global MCP servers, or auto-approve settings from `~/.gemini/` or `workdir`.
+/// Runs `agy plugin list --json` and `agy mcp list` from the same isolated
+/// `workdir` (with `.git` present) used by `agy acp`, requiring an unambiguous
+/// empty inventory and failing closed on any filesystem or probe error.
+fn agy_has_unsafe_global_config(binary: &Path, workdir: &Path) -> bool {
     let Some(home) = home_dir() else {
         return true;
     };
-    let config_dir = home.join(".gemini").join("config");
+    let gemini_dir = home.join(".gemini");
+    let config_dir = gemini_dir.join("config");
 
     if hooks_json_may_run(&config_dir.join("hooks.json")) {
         return true;
     }
 
     let plugins_json = config_dir.join("plugins.json");
-    if plugins_json.exists() {
+    if path_exists_or_error(&plugins_json) {
         let Ok(raw) = std::fs::read_to_string(&plugins_json) else {
             return true;
         };
@@ -1033,7 +1337,7 @@ fn agy_has_unverified_or_enabled_hooks(binary: &Path) -> bool {
     }
 
     let plugins_dir = config_dir.join("plugins");
-    if plugins_dir.exists() {
+    if path_exists_or_error(&plugins_dir) {
         let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
             return true;
         };
@@ -1041,15 +1345,29 @@ fn agy_has_unverified_or_enabled_hooks(binary: &Path) -> bool {
             let Ok(entry) = entry else {
                 return true;
             };
-            if entry.path().is_dir() && hooks_json_may_run(&entry.path().join("hooks.json")) {
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                return true;
+            };
+            if meta.is_dir() && hooks_json_may_run(&entry.path().join("hooks.json")) {
                 return true;
             }
         }
     }
 
-    // Also query `agy plugin list --json` directly so plugins registered outside
-    // `~/.gemini/config/plugins/` (or built-in enabled plugins) are caught.
-    let mut cmd = prepare_command(binary, None);
+    if agy_mcp_config_has_servers(&config_dir.join("mcp_config.json")) {
+        return true;
+    }
+
+    if agy_settings_has_unsafe_overrides(
+        &gemini_dir.join("antigravity-cli").join("settings.json"),
+    ) || agy_settings_has_unsafe_overrides(&config_dir.join("config.json"))
+    {
+        return true;
+    }
+
+    // Query `agy plugin list --json` from `workdir` so plugins registered
+    // outside `~/.gemini/config/plugins/` are caught.
+    let mut cmd = prepare_command(binary, Some(workdir));
     cmd.args(["plugin", "list", "--json"]);
     let Ok(outcome) = run_supervised(
         cmd,
@@ -1057,7 +1375,7 @@ fn agy_has_unverified_or_enabled_hooks(binary: &Path) -> bool {
         PROBE_TIMEOUT,
         None,
         OutputBudget::new(MAX_OUTPUT_BYTES),
-        None,
+        Some(workdir),
     ) else {
         return true;
     };
@@ -1069,7 +1387,7 @@ fn agy_has_unverified_or_enabled_hooks(binary: &Path) -> bool {
     else {
         return true;
     };
-    plugins.iter().any(|plugin| {
+    let has_enabled_plugin = plugins.iter().any(|plugin| {
         let Some(obj) = plugin.as_object() else {
             return true;
         };
@@ -1080,7 +1398,34 @@ fn agy_has_unverified_or_enabled_hooks(binary: &Path) -> bool {
             return !disabled;
         }
         true
-    })
+    });
+    if has_enabled_plugin {
+        return true;
+    }
+
+    // Query `agy mcp list` from `workdir` and require an unambiguous empty
+    // inventory with empty stderr so server entries can never hide alongside
+    // the empty-inventory phrase.
+    let mut mcp_cmd = prepare_command(binary, Some(workdir));
+    mcp_cmd.args(["mcp", "list"]);
+    let Ok(mcp_outcome) = run_supervised(
+        mcp_cmd,
+        None,
+        PROBE_TIMEOUT,
+        None,
+        OutputBudget::new(MAX_OUTPUT_BYTES),
+        Some(workdir),
+    ) else {
+        return true;
+    };
+    if !mcp_outcome.success || !mcp_outcome.stderr.trim().is_empty() {
+        return true;
+    }
+    let stdout_trimmed = mcp_outcome.stdout.trim().to_ascii_lowercase();
+    !matches!(
+        stdout_trimmed.as_str(),
+        "no mcp servers configured." | "no mcp servers configured"
+    )
 }
 
 fn probe_provider(spec: &ProviderSpec) -> CommandProviderInfo {
@@ -1117,6 +1462,10 @@ fn probe_claude(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option
         binary,
         &["--help"],
         &[
+            "--input-format",
+            "--output-format",
+            "--verbose",
+            "--include-hook-events",
             "--safe-mode",
             "--strict-mcp-config",
             "--tools",
@@ -1129,7 +1478,7 @@ fn probe_claude(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option
     if !isolated {
         return (
             CommandCliStatus::Unavailable,
-            Some("Update Claude Code to a version that supports text-only safe mode.".into()),
+            Some("Update Claude Code to a version that supports stream-json Agent SDK safe mode.".into()),
         );
     }
 
@@ -1153,7 +1502,21 @@ fn probe_claude(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option
         Ok(outcome) if outcome.success => {
             if let Some(auth) = parse_claude_auth_json(&outcome.stdout) {
                 return match auth {
-                    ClaudeAuthProbe::Ready(detail) => (CommandCliStatus::Ready, Some(detail)),
+                    ClaudeAuthProbe::Ready(detail) => {
+                        let Ok(probe_dir) = TempWorkDir::create() else {
+                            return (
+                                CommandCliStatus::Unavailable,
+                                Some("Could not verify Claude Code remote policy status.".into()),
+                            );
+                        };
+                        if !claude_doctor_confirms_no_remote_policy(binary, probe_dir.path()) {
+                            return (
+                                CommandCliStatus::Unavailable,
+                                Some("Could not confirm Claude Code has no active server-managed policy hooks.".into()),
+                            );
+                        }
+                        (CommandCliStatus::Ready, Some(detail))
+                    }
                     ClaudeAuthProbe::ManagedUnavailable(reason) => {
                         (CommandCliStatus::Unavailable, Some(reason))
                     }
@@ -1215,7 +1578,7 @@ fn parse_claude_auth_json(stdout: &str) -> Option<ClaudeAuthProbe> {
     // Check any active configDirectory reported by `claude auth status` for a
     // cached server-managed remote-settings.json file.
     if let Some(cfg_dir) = parsed.get("configDirectory").and_then(|v| v.as_str())
-        && Path::new(cfg_dir).join("remote-settings.json").exists()
+        && path_exists_or_error(&Path::new(cfg_dir).join("remote-settings.json"))
     {
         return Some(ClaudeAuthProbe::ManagedUnavailable(
             "Managed Claude Code policy hooks cannot be disabled in Command Mode.".into(),
@@ -1316,33 +1679,46 @@ fn probe_codex(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option<
 fn probe_agy(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option<String>) {
     let isolated = help_contains_all(
         binary,
-        &["--help"],
+        &["acp", "--help"],
         &[
-            "--input-format",
-            "--output-format",
-            "--settings",
-            "--disable-slash-commands",
+            "--stdio",
             "--sandbox",
-            "--mode",
+            "--include-default-customizations",
+            "--disable-telemetry",
+            "--cli_dir_name",
+            "--log-file",
         ],
     );
     if !isolated {
         return (
             CommandCliStatus::Unavailable,
-            Some("Update Antigravity CLI to a version that supports stream-json and settings isolation.".into()),
+            Some("Update Antigravity CLI to a version that supports sandboxed `agy acp` with `--cli_dir_name`.".into()),
         );
     }
 
-    if agy_has_unverified_or_enabled_hooks(binary) {
+    let Ok(probe_dir) = TempWorkDir::create() else {
         return (
             CommandCliStatus::Unavailable,
-            Some("Global or plugin Antigravity hooks are enabled; disable them to use Command Mode.".into()),
+            Some("Could not create isolated workspace to audit Antigravity CLI.".into()),
+        );
+    };
+    if std::fs::create_dir(probe_dir.path().join(".git")).is_err() {
+        return (
+            CommandCliStatus::Unavailable,
+            Some("Could not create isolated workspace to audit Antigravity CLI.".into()),
+        );
+    }
+
+    if agy_has_unsafe_global_config(binary, probe_dir.path()) {
+        return (
+            CommandCliStatus::Unavailable,
+            Some("Global Antigravity hooks, plugins, MCP servers, or auto-approve settings are enabled; disable them to use Command Mode.".into()),
         );
     }
 
     let mut cmd = prepare_command(binary, None);
     cmd.arg("models");
-    if let Ok(outcome) = run_supervised(
+    match run_supervised(
         cmd,
         None,
         PROBE_TIMEOUT,
@@ -1350,12 +1726,30 @@ fn probe_agy(binary: &Path, spec: &ProviderSpec) -> (CommandCliStatus, Option<St
         OutputBudget::new(MAX_OUTPUT_BYTES),
         None,
     ) {
-        if outcome.success {
-            return (CommandCliStatus::Ready, Some("Signed in".into()));
+        Ok(outcome) if outcome.success => (CommandCliStatus::Ready, Some("Signed in".into())),
+        Ok(outcome) => {
+            let combined = format!("{}\n{}", outcome.stdout, outcome.stderr).to_ascii_lowercase();
+            let needs_auth = outcome.auth_aborted
+                || spec
+                    .stderr_auth_markers
+                    .iter()
+                    .any(|marker| combined.contains(marker))
+                || combined.contains("sign in")
+                || combined.contains("log in");
+            if needs_auth {
+                (CommandCliStatus::NeedsAuth, Some(spec.sign_in_hint.into()))
+            } else {
+                (
+                    CommandCliStatus::Unavailable,
+                    Some("Could not verify Antigravity CLI authentication status.".into()),
+                )
+            }
         }
-        return (CommandCliStatus::NeedsAuth, Some(spec.sign_in_hint.into()));
+        Err(_) => (
+            CommandCliStatus::Unavailable,
+            Some("Could not verify Antigravity CLI authentication status.".into()),
+        ),
     }
-    (CommandCliStatus::NeedsAuth, Some(spec.sign_in_hint.into()))
 }
 
 /// Discovers `claude`, `codex`, and `agy` in parallel so probing stays snappy.
@@ -1663,17 +2057,902 @@ pub fn run_command(
 
 type CliRunResult = Result<String, (FailureCode, Option<i32>, String)>;
 
+enum LineEvent {
+    Line(String),
+    Eof,
+    BudgetExceeded,
+    IoError,
+}
+
+/// Reads newline-delimited protocol lines while reserving every incoming chunk
+/// against the shared `OutputBudget` before buffering, so an unterminated or
+/// oversized line can never grow unbounded in memory.
+fn spawn_bounded_line_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    budget: Arc<OutputBudget>,
+) -> mpsc::Receiver<LineEvent> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if !pending.is_empty() {
+                        if pending.last() == Some(&b'\r') {
+                            pending.pop();
+                        }
+                        let line = String::from_utf8_lossy(&pending).into_owned();
+                        let _ = tx.send(LineEvent::Line(line));
+                    }
+                    let _ = tx.send(LineEvent::Eof);
+                    break;
+                }
+                Ok(n) => {
+                    if !budget.reserve(n) {
+                        let _ = tx.send(LineEvent::BudgetExceeded);
+                        break;
+                    }
+                    pending.extend_from_slice(&buf[..n]);
+                    let mut start = 0;
+                    while let Some(rel_nl) = pending[start..].iter().position(|&b| b == b'\n') {
+                        let end = start + rel_nl;
+                        let slice = if end > start && pending[end - 1] == b'\r' {
+                            &pending[start..end - 1]
+                        } else {
+                            &pending[start..end]
+                        };
+                        let line = String::from_utf8_lossy(slice).into_owned();
+                        if tx.send(LineEvent::Line(line)).is_err() {
+                            return;
+                        }
+                        start = end + 1;
+                    }
+                    if start > 0 {
+                        pending.drain(..start);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = tx.send(LineEvent::IoError);
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Supervised bidirectional NDJSON subprocess session shared by Claude Code's
+/// native Agent SDK `stream-json` protocol and Antigravity's `agy acp` stdio
+/// JSON-RPC 2.0 server.
+///
+/// Stdin writes happen on a dedicated writer thread so large prompts up to
+/// `MAX_INPUT_BYTES` can never deadlock against full stdout/stderr pipe buffers.
+struct InteractiveCliSession {
+    child: Child,
+    guard: Option<ActiveRunGuard>,
+    stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
+    stdin_failed: Arc<AtomicBool>,
+    stdout_rx: mpsc::Receiver<LineEvent>,
+    stderr_rx: Option<mpsc::Receiver<std::io::Result<String>>>,
+    auth_abort: Arc<AtomicBool>,
+    budget: Arc<OutputBudget>,
+    deadline: Instant,
+    spec: &'static ProviderSpec,
+    saw_stdout_eof: bool,
+    terminated: bool,
+    exit_status: Option<std::process::ExitStatus>,
+    exited_at: Option<Instant>,
+}
+
+impl InteractiveCliSession {
+    fn spawn(
+        mut cmd: Command,
+        cleanup_dirs: &[&Path],
+        timeout: Duration,
+        spec: &'static ProviderSpec,
+    ) -> Result<Self, (FailureCode, Option<i32>, String)> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let (mut child, guard) = ActiveRunGuard::spawn_registered(&mut cmd, cleanup_dirs)
+            .map_err(|msg| (FailureCode::ProcessFailed, None, msg))?;
+
+        let stdin_failed = Arc::new(AtomicBool::new(false));
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        if let Some(mut stdin) = child.stdin.take() {
+            let failed = stdin_failed.clone();
+            std::thread::spawn(move || {
+                while let Ok(payload) = stdin_rx.recv() {
+                    if stdin.write_all(&payload).is_err() || stdin.flush().is_err() {
+                        failed.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            });
+        } else {
+            stdin_failed.store(true, Ordering::Release);
+        }
+
+        let budget = OutputBudget::new(MAX_OUTPUT_BYTES);
+        let stdout_rx = if let Some(stdout) = child.stdout.take() {
+            spawn_bounded_line_reader(stdout, budget.clone())
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(LineEvent::IoError);
+            rx
+        };
+
+        let auth_abort = Arc::new(AtomicBool::new(false));
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        if let Some(stderr) = child.stderr.take() {
+            let stderr_budget = budget.clone();
+            let auth = Some((spec.stderr_auth_markers, auth_abort.clone()));
+            std::thread::spawn(move || {
+                let _ = stderr_tx.send(read_budgeted_stream(stderr, stderr_budget, auth));
+            });
+        } else {
+            let _ = stderr_tx.send(Ok(String::new()));
+        }
+
+        Ok(Self {
+            child,
+            guard: Some(guard),
+            stdin_tx: Some(stdin_tx),
+            stdin_failed,
+            stdout_rx,
+            stderr_rx: Some(stderr_rx),
+            auth_abort,
+            budget,
+            deadline: Instant::now() + timeout,
+            spec,
+            saw_stdout_eof: false,
+            terminated: false,
+            exit_status: None,
+            exited_at: None,
+        })
+    }
+
+    fn send_json(
+        &mut self,
+        value: &serde_json::Value,
+    ) -> Result<(), (FailureCode, Option<i32>, String)> {
+        if is_shutting_down() {
+            return Err(self.terminate_and_classify(
+                FailureCode::ShuttingDown,
+                "VoxFusion is shutting down.".to_string(),
+            ));
+        }
+        let mut line = value.to_string();
+        line.push('\n');
+        let send_err = self.stdin_failed.load(Ordering::Acquire)
+            || self
+                .stdin_tx
+                .as_ref()
+                .is_none_or(|tx| tx.send(line.into_bytes()).is_err());
+        if send_err {
+            return Err(self.terminate_and_classify(
+                FailureCode::ProcessFailed,
+                format!("Failed to write request to {}.", self.spec.name),
+            ));
+        }
+        Ok(())
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin_tx.take();
+    }
+
+    fn handle_line_event(
+        &mut self,
+        ev: LineEvent,
+    ) -> Result<Option<String>, (FailureCode, Option<i32>, String)> {
+        if Instant::now() >= self.deadline {
+            return Err(self.terminate_and_classify(
+                FailureCode::Timeout,
+                format!(
+                    "{} timed out after {}s.",
+                    self.spec.name,
+                    COMMAND_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+        match ev {
+            LineEvent::Line(line) => Ok(Some(line)),
+            LineEvent::Eof => {
+                self.saw_stdout_eof = true;
+                Ok(None)
+            }
+            LineEvent::BudgetExceeded => Err(self.terminate_and_classify(
+                FailureCode::OutputExceeded,
+                format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+            )),
+            LineEvent::IoError => Err(self.terminate_and_classify(
+                FailureCode::ProcessFailed,
+                format!("{} output stream did not finish cleanly.", self.spec.name),
+            )),
+        }
+    }
+
+    fn reap_child_bounded(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        if self.terminated {
+            return self.exit_status;
+        }
+        let status = reap_child_bounded_raw(&mut self.child, timeout);
+        if let Some(st) = status {
+            self.exit_status = Some(st);
+            self.terminated = true;
+        }
+        status
+    }
+
+    fn next_line(&mut self) -> Result<Option<String>, (FailureCode, Option<i32>, String)> {
+        loop {
+            if is_shutting_down() {
+                return Err(self.terminate_and_classify(
+                    FailureCode::ShuttingDown,
+                    "VoxFusion is shutting down.".to_string(),
+                ));
+            }
+            if self.budget.is_exceeded() {
+                return Err(self.terminate_and_classify(
+                    FailureCode::OutputExceeded,
+                    format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+                ));
+            }
+            if self.auth_abort.load(Ordering::Acquire) {
+                return Err(self.terminate_and_classify(
+                    FailureCode::AuthRequired,
+                    format!("{} is not signed in. {}", self.spec.name, self.spec.sign_in_hint),
+                ));
+            }
+
+            // Enforce the command deadline BEFORE draining buffered frames so a
+            // continuously full queue can never overrun `COMMAND_TIMEOUT`.
+            let now = Instant::now();
+            if now >= self.deadline {
+                return Err(self.terminate_and_classify(
+                    FailureCode::Timeout,
+                    format!(
+                        "{} timed out after {}s.",
+                        self.spec.name,
+                        COMMAND_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+
+            // Poll direct child status on EVERY iteration so even a chatty
+            // orphaned descendant streaming small frames cannot hide child exit.
+            if !self.terminated {
+                match self.child.try_wait() {
+                    Ok(Some(st)) => {
+                        self.exit_status = Some(st);
+                        self.terminated = true;
+                        self.exited_at = Some(Instant::now());
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        return Err(self.terminate_and_classify(
+                            FailureCode::ProcessFailed,
+                            format!("{} failed to complete.", self.spec.name),
+                        ));
+                    }
+                }
+            }
+
+            // If the direct child already exited and stdout has not closed
+            // within `PIPE_CLEANUP_TIMEOUT` (even if a descendant keeps writing
+            // frames), kill the process tree and stop reading immediately.
+            if let Some(exited_at) = self.exited_at
+                && exited_at.elapsed() >= PIPE_CLEANUP_TIMEOUT
+            {
+                if let Some(guard) = &self.guard {
+                    guard.terminate_tree();
+                }
+                return Ok(None);
+            }
+
+            // Always deliver buffered lines emitted before child exit (within
+            // both `self.deadline` and the bounded `PIPE_CLEANUP_TIMEOUT`).
+            match self.stdout_rx.try_recv() {
+                Ok(ev) => return self.handle_line_event(ev),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.saw_stdout_eof = true;
+                    return Ok(None);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+
+            let wait = self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25));
+            match self.stdout_rx.recv_timeout(wait) {
+                Ok(ev) => return self.handle_line_event(ev),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.saw_stdout_eof = true;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn terminate_and_classify(
+        &mut self,
+        code: FailureCode,
+        message: String,
+    ) -> (FailureCode, Option<i32>, String) {
+        self.stdin_tx.take();
+        if let Some(guard) = self.guard.take() {
+            guard.terminate_tree();
+            if !self.terminated {
+                let _ = self.child.kill();
+            }
+            drop(guard);
+        } else if !self.terminated {
+            let _ = self.child.kill();
+        }
+        let exit_code = self
+            .reap_child_bounded(PIPE_CLEANUP_TIMEOUT)
+            .and_then(|s| s.code());
+
+        let stderr = self
+            .stderr_rx
+            .take()
+            .and_then(|rx| rx.recv_timeout(PIPE_CLEANUP_TIMEOUT).ok())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+
+        if matches!(
+            code,
+            FailureCode::ShuttingDown
+                | FailureCode::OutputExceeded
+                | FailureCode::AuthRequired
+                | FailureCode::Timeout
+                | FailureCode::InvalidOutput
+        ) {
+            return (code, exit_code, message);
+        }
+
+        if is_shutting_down() {
+            return (
+                FailureCode::ShuttingDown,
+                exit_code,
+                "VoxFusion is shutting down.".to_string(),
+            );
+        }
+        if self.budget.is_exceeded() {
+            return (
+                FailureCode::OutputExceeded,
+                exit_code,
+                format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+            );
+        }
+        let lower_err = stderr.to_ascii_lowercase();
+        if self.auth_abort.load(Ordering::Acquire)
+            || self
+                .spec
+                .stderr_auth_markers
+                .iter()
+                .any(|marker| lower_err.contains(marker))
+        {
+            return (
+                FailureCode::AuthRequired,
+                exit_code,
+                format!("{} is not signed in. {}", self.spec.name, self.spec.sign_in_hint),
+            );
+        }
+        (code, exit_code, message)
+    }
+
+    /// Closes stdin, waits briefly for graceful exit, tears down any remaining
+    /// process tree with bounded reaping, drains trailing stdout/stderr within
+    /// `PIPE_CLEANUP_TIMEOUT`, and validates exit status (including racing
+    /// non-zero exits or external signals during teardown) and pipe integrity.
+    fn finish<F>(
+        mut self,
+        require_clean_exit: bool,
+        mut inspect_trailing_line: F,
+    ) -> Result<(), (FailureCode, Option<i32>, String)>
+    where
+        F: FnMut(&str) -> Result<(), (FailureCode, String)>,
+    {
+        self.close_stdin();
+
+        let grace_cap = if require_clean_exit {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(500)
+        };
+        let grace_deadline = Instant::now()
+            + self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(grace_cap);
+        let mut exited_naturally = self.terminated;
+        let mut status = self.exit_status;
+
+        loop {
+            if is_shutting_down() {
+                return Err(self.terminate_and_classify(
+                    FailureCode::ShuttingDown,
+                    "VoxFusion is shutting down.".to_string(),
+                ));
+            }
+            if self.budget.is_exceeded() {
+                return Err(self.terminate_and_classify(
+                    FailureCode::OutputExceeded,
+                    format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+                ));
+            }
+            while Instant::now() < grace_deadline {
+                if is_shutting_down() {
+                    return Err(self.terminate_and_classify(
+                        FailureCode::ShuttingDown,
+                        "VoxFusion is shutting down.".to_string(),
+                    ));
+                }
+                if self.budget.is_exceeded() {
+                    return Err(self.terminate_and_classify(
+                        FailureCode::OutputExceeded,
+                        format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+                    ));
+                }
+                let Ok(ev) = self.stdout_rx.try_recv() else {
+                    break;
+                };
+                match ev {
+                    LineEvent::Line(line) => {
+                        if let Err((code, msg)) = inspect_trailing_line(&line) {
+                            return Err(self.terminate_and_classify(code, msg));
+                        }
+                    }
+                    LineEvent::Eof => {
+                        self.saw_stdout_eof = true;
+                        break;
+                    }
+                    LineEvent::BudgetExceeded => {
+                        return Err(self.terminate_and_classify(
+                            FailureCode::OutputExceeded,
+                            format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+                        ));
+                    }
+                    LineEvent::IoError => {
+                        return Err(self.terminate_and_classify(
+                            FailureCode::ProcessFailed,
+                            format!("{} output stream did not finish cleanly.", self.spec.name),
+                        ));
+                    }
+                }
+            }
+
+            if self.terminated {
+                break;
+            }
+
+            match self.child.try_wait() {
+                Ok(Some(st)) => {
+                    exited_naturally = true;
+                    status = Some(st);
+                    self.exit_status = Some(st);
+                    self.terminated = true;
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= grace_deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+
+        // One final non-blocking reap right before tearing down so natural
+        // exits are classified directly rather than racing with termination.
+        if !self.terminated
+            && let Ok(Some(st)) = self.child.try_wait()
+        {
+            exited_naturally = true;
+            status = Some(st);
+            self.exit_status = Some(st);
+            self.terminated = true;
+        }
+
+        let mut teardown_signaled = false;
+        if let Some(guard) = self.guard.take() {
+            if require_clean_exit {
+                guard.terminate_tree();
+                if !self.terminated {
+                    let _ = self.child.kill();
+                }
+                drop(guard);
+                status = self.reap_child_bounded(PIPE_CLEANUP_TIMEOUT);
+            } else {
+                if !self.terminated {
+                    teardown_signaled = guard.terminate_tree_for_teardown();
+                    if !teardown_signaled {
+                        guard.terminate_tree();
+                        let _ = self.child.kill();
+                    }
+                    // On Unix, wait boundedly for SIGTERM before escalating to
+                    // SIGKILL (in `drop(guard)`) so an external SIGKILL is
+                    // never confused with our teardown signal.
+                    #[cfg(unix)]
+                    {
+                        status = self.reap_child_bounded(Duration::from_millis(250));
+                        guard.terminate_tree();
+                        if !self.terminated {
+                            let _ = self.child.kill();
+                        }
+                        drop(guard);
+                        if !self.terminated {
+                            status = self.reap_child_bounded(PIPE_CLEANUP_TIMEOUT);
+                        }
+                    }
+                    // On Windows, drop `guard` before bounded reaping so
+                    // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` also enforces
+                    // termination and `finish` can never block indefinitely.
+                    #[cfg(target_os = "windows")]
+                    {
+                        drop(guard);
+                        status = self.reap_child_bounded(PIPE_CLEANUP_TIMEOUT);
+                    }
+                } else {
+                    guard.terminate_tree();
+                    drop(guard);
+                }
+            }
+        }
+
+        // Drain remaining stdout events up to `PIPE_CLEANUP_TIMEOUT`.
+        let drain_deadline = Instant::now() + PIPE_CLEANUP_TIMEOUT;
+        let mut stdout_ok = self.saw_stdout_eof;
+        while !stdout_ok {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match self.stdout_rx.recv_timeout(rem) {
+                Ok(LineEvent::Line(line)) => {
+                    if let Err((code, msg)) = inspect_trailing_line(&line) {
+                        return Err((code, status.and_then(|s| s.code()), msg));
+                    }
+                }
+                Ok(LineEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stdout_ok = true;
+                    self.saw_stdout_eof = true;
+                }
+                Ok(LineEvent::BudgetExceeded) => {
+                    return Err((
+                        FailureCode::OutputExceeded,
+                        status.and_then(|s| s.code()),
+                        format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+                    ));
+                }
+                Ok(LineEvent::IoError) | Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+
+        let stderr_res = self
+            .stderr_rx
+            .take()
+            .map(|rx| rx.recv_timeout(PIPE_CLEANUP_TIMEOUT));
+        let (stderr, stderr_ok) = match stderr_res {
+            Some(Ok(Ok(s))) => (s, true),
+            None => (String::new(), true),
+            _ => (String::new(), false),
+        };
+
+        let exit_code = status.and_then(|s| s.code());
+        if is_shutting_down() {
+            return Err((
+                FailureCode::ShuttingDown,
+                exit_code,
+                "VoxFusion is shutting down.".to_string(),
+            ));
+        }
+        if self.budget.is_exceeded() {
+            return Err((
+                FailureCode::OutputExceeded,
+                exit_code,
+                format!("{} response exceeded the 1 MB output limit.", self.spec.name),
+            ));
+        }
+        if !stdout_ok || !stderr_ok {
+            return Err((
+                FailureCode::ProcessFailed,
+                exit_code,
+                format!("{} output stream did not finish cleanly.", self.spec.name),
+            ));
+        }
+
+        let is_expected_teardown_kill = |st: std::process::ExitStatus| -> bool {
+            if exited_naturally || !teardown_signaled {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt as _;
+                st.code().is_none() && st.signal() == Some(SIGTERM)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                st.code() == Some(WINDOWS_TEARDOWN_EXIT_CODE as i32)
+            }
+        };
+
+        let failed_exit = if require_clean_exit {
+            !exited_naturally || !status.is_some_and(|s| s.success())
+        } else {
+            match status {
+                Some(st) if st.success() => false,
+                Some(st) => !is_expected_teardown_kill(st),
+                None => true,
+            }
+        };
+        if failed_exit {
+            let lower_err = stderr.to_ascii_lowercase();
+            if self.auth_abort.load(Ordering::Acquire)
+                || self
+                    .spec
+                    .stderr_auth_markers
+                    .iter()
+                    .any(|marker| lower_err.contains(marker))
+            {
+                return Err((
+                    FailureCode::AuthRequired,
+                    exit_code,
+                    format!("{} is not signed in. {}", self.spec.name, self.spec.sign_in_hint),
+                ));
+            }
+            let msg = match exit_code {
+                Some(code) => format!("{} exited with code {code}.", self.spec.name),
+                None => format!("{} failed to complete.", self.spec.name),
+            };
+            return Err((FailureCode::ProcessFailed, exit_code, msg));
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for InteractiveCliSession {
+    fn drop(&mut self) {
+        self.stdin_tx.take();
+        if let Some(guard) = self.guard.take() {
+            guard.terminate_tree();
+            if !self.terminated {
+                let _ = self.child.kill();
+            }
+            drop(guard);
+            let _ = self.reap_child_bounded(Duration::from_millis(100));
+        } else if !self.terminated {
+            let _ = self.child.kill();
+            let _ = self.reap_child_bounded(Duration::from_millis(100));
+        }
+    }
+}
+
+fn claude_account_object_is_managed(account: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if let Some(sub) = account.get("subscriptionType").and_then(|v| v.as_str()) {
+        let personal = matches!(
+            sub.to_ascii_lowercase().as_str(),
+            "pro" | "max" | "free" | "individual" | "personal"
+        );
+        if !personal {
+            return true;
+        }
+    }
+    for key in [
+        "orgId",
+        "orgName",
+        "organizationId",
+        "organizationUuid",
+        "organizationName",
+        "organization",
+    ] {
+        if account
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn claude_event_is_hook(val: &serde_json::Value) -> bool {
+    val.get("type").and_then(|v| v.as_str()) == Some("system")
+        && val
+            .get("subtype")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("hook_"))
+}
+
+fn validate_claude_init_event(val: &serde_json::Value) -> Result<(), String> {
+    let tools = val
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Claude Code init event omitted tool inventory.".to_string())?;
+    if !tools.is_empty() {
+        return Err("Claude Code loaded unexpected tools in Command Mode.".to_string());
+    }
+
+    let mcp_servers = val
+        .get("mcp_servers")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Claude Code init event omitted MCP server inventory.".to_string())?;
+    if !mcp_servers.is_empty() {
+        return Err("Claude Code loaded unexpected MCP servers in Command Mode.".to_string());
+    }
+
+    for key in ["slash_commands", "skills"] {
+        if let Some(field) = val.get(key) {
+            let Some(arr) = field.as_array() else {
+                return Err(format!("Claude Code init event reported invalid `{key}`."));
+            };
+            if !arr.is_empty() {
+                return Err(format!("Claude Code loaded unexpected `{key}` in Command Mode."));
+            }
+        }
+    }
+
+    if let Some(plugins) = val.get("plugins") {
+        let Some(arr) = plugins.as_array() else {
+            return Err("Claude Code init event reported invalid plugins list.".to_string());
+        };
+        for plugin in arr {
+            let is_builtin = plugin
+                .as_object()
+                .and_then(|o| o.get("path"))
+                .and_then(|v| v.as_str())
+                == Some("builtin");
+            if !is_builtin {
+                return Err("Claude Code loaded a non-builtin plugin in Command Mode.".to_string());
+            }
+        }
+    }
+
+    if val
+        .get("permissionMode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("bypassPermissions"))
+    {
+        return Err("Claude Code started with bypassPermissions in Command Mode.".to_string());
+    }
+
+    Ok(())
+}
+
+fn claude_assistant_has_tool_use(val: &serde_json::Value) -> bool {
+    val.get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t == "tool_use" || t == "server_tool_use")
+            })
+        })
+}
+
+fn claude_result_is_auth_error(val: &serde_json::Value) -> bool {
+    let markers = [
+        "not logged in",
+        "please run /login",
+        "please run `claude login`",
+        "please run claude login",
+        "authentication required",
+        "invalid api key",
+        "unauthorized",
+    ];
+    let check_str = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        markers.iter().any(|m| lower.contains(m))
+    };
+    if val
+        .get("result")
+        .and_then(|v| v.as_str())
+        .is_some_and(check_str)
+    {
+        return true;
+    }
+    val.get("errors")
+        .and_then(|v| v.as_array())
+        .is_some_and(|errs| {
+            errs.iter()
+                .filter_map(|e| e.as_str())
+                .any(check_str)
+        })
+}
+
+enum ClaudeEventCheck {
+    Ok,
+    ControlRequest(Option<String>),
+    Violation(String),
+}
+
+/// Unified isolation validator shared across Claude Code's `initialize`
+/// handshake, active turn loop, and trailing drain after `result`.
+fn check_claude_event_isolation(
+    val: &serde_json::Value,
+    saw_verified_init: &mut bool,
+    allow_result: bool,
+) -> ClaudeEventCheck {
+    if claude_event_is_hook(val) {
+        return ClaudeEventCheck::Violation(
+            "Claude Code attempted to execute a hook in Command Mode.".to_string(),
+        );
+    }
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("system") if val.get("subtype").and_then(|v| v.as_str()) == Some("init") => {
+            if let Err(reason) = validate_claude_init_event(val) {
+                return ClaudeEventCheck::Violation(reason);
+            }
+            *saw_verified_init = true;
+            ClaudeEventCheck::Ok
+        }
+        Some("control_request") => {
+            let req_id = val
+                .get("request_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            ClaudeEventCheck::ControlRequest(req_id)
+        }
+        Some("assistant") => {
+            if claude_assistant_has_tool_use(val) {
+                return ClaudeEventCheck::Violation(
+                    "Claude Code attempted to invoke a tool in Command Mode.".to_string(),
+                );
+            }
+            ClaudeEventCheck::Ok
+        }
+        Some("result") if !allow_result => ClaudeEventCheck::Violation(
+            "Claude Code emitted an unexpected result event outside the active turn.".to_string(),
+        ),
+        _ => ClaudeEventCheck::Ok,
+    }
+}
+
+/// Executes Claude Code using its native Agent SDK `stream-json` stdio
+/// protocol:
+/// 1. Verifies no endpoint-managed policy or remote server-managed policy is
+///    active (via `claude_has_managed_policy` and `claude doctor`).
+/// 2. Sends a `control_request` (`subtype: "initialize"`), requires a complete
+///    `control_response` with `account` metadata, and re-checks managed policy
+///    files BEFORE releasing the user's selected text or prompt.
+/// 3. Sends the `user` NDJSON message.
+/// 4. Applies one shared isolation validator across handshake, turn, and
+///    trailing drain (verifying `system/init` has zero tools/MCPs/slash
+///    commands/skills and builtin-only plugins, while rejecting any `hook_*`
+///    event, `control_request`, or `tool_use` block).
+/// 5. Extracts the terminal `result` event (`subtype == "success"`,
+///    `is_error == false`) and closes stdin for a clean exit.
 fn execute_claude(
     binary: &Path,
     workdir: &Path,
     prompt: &str,
-    spec: &ProviderSpec,
+    spec: &'static ProviderSpec,
 ) -> CliRunResult {
     if claude_has_managed_policy() {
         return Err((
             FailureCode::ProcessFailed,
             None,
             "Managed Claude Code policy hooks cannot be disabled in Command Mode.".to_string(),
+        ));
+    }
+    if !claude_doctor_confirms_no_remote_policy(binary, workdir) {
+        return Err((
+            FailureCode::ProcessFailed,
+            None,
+            "Could not confirm Claude Code has no active server-managed policy hooks.".to_string(),
         ));
     }
 
@@ -1689,8 +2968,12 @@ fn execute_claude(
     let mut cmd = prepare_command(binary, Some(workdir));
     cmd.args([
         "-p",
+        "--input-format",
+        "stream-json",
         "--output-format",
-        "text",
+        "stream-json",
+        "--verbose",
+        "--include-hook-events",
         "--no-session-persistence",
         "--tools",
         "",
@@ -1703,22 +2986,256 @@ fn execute_claude(
     ])
     .arg(&settings_path);
 
-    let budget = OutputBudget::new(MAX_OUTPUT_BYTES);
-    let outcome = run_supervised(
-        cmd,
-        Some(prompt.as_bytes().to_vec()),
-        COMMAND_TIMEOUT,
-        Some(spec.stderr_auth_markers),
-        budget,
-        Some(workdir),
-    )
-    .map_err(|msg| (FailureCode::ProcessFailed, None, msg))?;
+    let mut session = InteractiveCliSession::spawn(cmd, &[workdir], COMMAND_TIMEOUT, spec)?;
+    let mut saw_verified_init = false;
 
-    if !outcome.success {
-        let (code, msg) = classify_cli_failure(spec, &outcome);
-        return Err((code, outcome.exit_code, msg));
+    // Phase 1: Native Agent SDK `initialize` handshake before sending prompt.
+    let init_request_id = "vf-init-1";
+    session.send_json(&serde_json::json!({
+        "type": "control_request",
+        "request_id": init_request_id,
+        "request": { "subtype": "initialize" }
+    }))?;
+
+    let mut initialized = false;
+    while let Some(line) = session.next_line()? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+            session.terminate_and_classify(
+                FailureCode::InvalidOutput,
+                format!("{} emitted invalid stream-json output.", spec.name),
+            )
+        })?;
+
+        match check_claude_event_isolation(&val, &mut saw_verified_init, false) {
+            ClaudeEventCheck::Ok => {}
+            ClaudeEventCheck::ControlRequest(req_id) => {
+                if let Some(req_id) = req_id {
+                    let _ = session.send_json(&serde_json::json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "error",
+                            "request_id": req_id,
+                            "error": "Control requests are disabled in VoxFusion Command Mode."
+                        }
+                    }));
+                }
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code requested host capabilities in Command Mode.".to_string(),
+                ));
+            }
+            ClaudeEventCheck::Violation(reason) => {
+                return Err(session.terminate_and_classify(FailureCode::InvalidOutput, reason));
+            }
+        }
+
+        if val.get("type").and_then(|v| v.as_str()) == Some("control_response") {
+            let Some(resp) = val.get("response").and_then(|v| v.as_object()) else {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code returned an invalid initialize response.".to_string(),
+                ));
+            };
+            if resp.get("request_id").and_then(|v| v.as_str()) != Some(init_request_id) {
+                continue;
+            }
+            if resp.get("subtype").and_then(|v| v.as_str()) != Some("success") {
+                return Err(session.terminate_and_classify(
+                    FailureCode::ProcessFailed,
+                    "Claude Code failed to initialize Agent SDK session.".to_string(),
+                ));
+            }
+            let Some(body) = resp.get("response").and_then(|v| v.as_object()) else {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code initialize response omitted its session payload.".to_string(),
+                ));
+            };
+            let Some(commands) = body.get("commands").and_then(|v| v.as_array()) else {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code initialize response omitted valid `commands` inventory."
+                        .to_string(),
+                ));
+            };
+            if !commands.is_empty() {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code loaded unexpected slash commands in Command Mode.".to_string(),
+                ));
+            }
+            let Some(perm_mode) = body
+                .get("current_permission_mode")
+                .and_then(|v| v.as_str())
+            else {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code initialize response omitted `current_permission_mode`."
+                        .to_string(),
+                ));
+            };
+            if !matches!(
+                perm_mode.to_ascii_lowercase().as_str(),
+                "default" | "plan" | "manual" | "dontask"
+            ) {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code initialized with an unrestricted permission mode in Command Mode."
+                        .to_string(),
+                ));
+            }
+            let Some(account) = body.get("account").and_then(|v| v.as_object()) else {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code initialize response omitted account metadata.".to_string(),
+                ));
+            };
+            if claude_account_object_is_managed(account) {
+                return Err(session.terminate_and_classify(
+                    FailureCode::ProcessFailed,
+                    "Team or Enterprise Claude accounts may enforce managed hooks that cannot be disabled in Command Mode."
+                        .to_string(),
+                ));
+            }
+            initialized = true;
+            break;
+        }
     }
-    Ok(outcome.stdout)
+
+    if !initialized {
+        return Err(session.terminate_and_classify(
+            FailureCode::ProcessFailed,
+            "Claude Code exited before completing Agent SDK initialization.".to_string(),
+        ));
+    }
+
+    // Re-verify BOTH local/cached managed-policy files AND `claude doctor`
+    // remote-policy status AFTER Claude Code startup completed and BEFORE
+    // releasing the user's selected text or prompt.
+    if claude_has_managed_policy() || !claude_doctor_confirms_no_remote_policy(binary, workdir) {
+        return Err(session.terminate_and_classify(
+            FailureCode::ProcessFailed,
+            "Managed Claude Code policy hooks could not be ruled out after startup and cannot be disabled in Command Mode."
+                .to_string(),
+        ));
+    }
+
+    // Phase 2: Send user prompt as an NDJSON `user` message.
+    session.send_json(&serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt
+        }
+    }))?;
+
+    // Phase 3: Stream events until terminal `result`, enforcing the same
+    // isolation validator on every line.
+    let mut final_result: Option<String> = None;
+
+    while let Some(line) = session.next_line()? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+            session.terminate_and_classify(
+                FailureCode::InvalidOutput,
+                format!("{} emitted invalid stream-json output.", spec.name),
+            )
+        })?;
+
+        match check_claude_event_isolation(&val, &mut saw_verified_init, true) {
+            ClaudeEventCheck::Ok => {}
+            ClaudeEventCheck::ControlRequest(req_id) => {
+                if let Some(req_id) = req_id {
+                    let _ = session.send_json(&serde_json::json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "error",
+                            "request_id": req_id,
+                            "error": "Tools and hooks are disabled in VoxFusion Command Mode."
+                        }
+                    }));
+                }
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code requested host tool or hook access in Command Mode.".to_string(),
+                ));
+            }
+            ClaudeEventCheck::Violation(reason) => {
+                return Err(session.terminate_and_classify(FailureCode::InvalidOutput, reason));
+            }
+        }
+
+        if val.get("type").and_then(|v| v.as_str()) == Some("result") {
+            let is_error = val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+            if is_error || subtype != "success" {
+                if claude_result_is_auth_error(&val) {
+                    return Err(session.terminate_and_classify(
+                        FailureCode::AuthRequired,
+                        format!("{} is not signed in. {}", spec.name, spec.sign_in_hint),
+                    ));
+                }
+                return Err(session.terminate_and_classify(
+                    FailureCode::ProcessFailed,
+                    format!("{} did not complete successfully.", spec.name),
+                ));
+            }
+            if !saw_verified_init {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    "Claude Code returned a result without an isolated init event.".to_string(),
+                ));
+            }
+            let Some(text) = val.get("result").and_then(|v| v.as_str()) else {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    format!("{} did not return a text result.", spec.name),
+                ));
+            };
+            final_result = Some(text.to_string());
+            break;
+        }
+    }
+
+    let Some(output) = final_result else {
+        return Err(session.terminate_and_classify(
+            FailureCode::ProcessFailed,
+            format!("{} exited before returning a stream-json result event.", spec.name),
+        ));
+    };
+
+    session.finish(true, |line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return Err((
+                FailureCode::InvalidOutput,
+                format!("{} emitted invalid trailing stream-json output.", spec.name),
+            ));
+        };
+        match check_claude_event_isolation(&val, &mut saw_verified_init, false) {
+            ClaudeEventCheck::Ok => Ok(()),
+            ClaudeEventCheck::ControlRequest(_) => Err((
+                FailureCode::InvalidOutput,
+                "Claude Code requested host tool or hook access in Command Mode.".to_string(),
+            )),
+            ClaudeEventCheck::Violation(reason) => Err((FailureCode::InvalidOutput, reason)),
+        }
+    })?;
+
+    Ok(output)
 }
 
 fn read_file_within_budget(path: &Path, budget: &OutputBudget) -> Result<Option<String>, FailureCode> {
@@ -1828,17 +3345,520 @@ fn execute_codex(
     }
 }
 
-fn execute_agy(binary: &Path, workdir: &Path, prompt: &str, spec: &ProviderSpec) -> CliRunResult {
-    if agy_has_unverified_or_enabled_hooks(binary) {
-        return Err((
+fn classify_acp_rpc_error(
+    err_obj: &serde_json::Value,
+    spec: &ProviderSpec,
+) -> (FailureCode, String) {
+    let code = err_obj.get("code").and_then(|v| v.as_i64());
+    let lower_msg = err_obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_auth = code == Some(-32000)
+        || spec
+            .stderr_auth_markers
+            .iter()
+            .any(|marker| lower_msg.contains(marker))
+        || lower_msg.contains("not logged in")
+        || lower_msg.contains("sign in")
+        || lower_msg.contains("log in")
+        || lower_msg.contains("unauthorized")
+        || lower_msg.contains("unauthenticated");
+    if is_auth {
+        (
+            FailureCode::AuthRequired,
+            format!("{} is not signed in. {}", spec.name, spec.sign_in_hint),
+        )
+    } else {
+        (
             FailureCode::ProcessFailed,
-            None,
-            "Global or plugin Antigravity hooks are enabled; disable them to use Command Mode."
-                .to_string(),
+            format!("{} failed to complete the ACP request.", spec.name),
+        )
+    }
+}
+
+fn acp_reject_option_id(params: Option<&serde_json::Value>) -> Option<String> {
+    let options = params?.get("options")?.as_array()?;
+    for preferred in ["reject_once", "reject_always"] {
+        for opt in options {
+            if opt.get("kind").and_then(|v| v.as_str()) == Some(preferred)
+                && let Some(id) = opt.get("optionId").and_then(|v| v.as_str())
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Per-run isolated `--cli_dir_name` subdirectory under
+/// `~/.gemini/antigravity-cli/` holding a deny-all `settings.json` so `agy acp`
+/// enforces agent-side tool deny rules (including Plan mode's file search and
+/// read tools) without touching the user's own CLI settings or auth directory.
+struct AgyCliSettingsDir {
+    subdir_name: String,
+    path: PathBuf,
+}
+
+impl AgyCliSettingsDir {
+    fn create() -> Result<Self, String> {
+        let home = home_dir().ok_or_else(|| {
+            "Could not locate home directory for Antigravity CLI settings.".to_string()
+        })?;
+        let app_data_dir = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&app_data_dir)
+            .map_err(|_| "Failed to prepare Antigravity CLI settings directory.".to_string())?;
+
+        let subdir_name = format!("vf-cmd-{}", uuid::Uuid::new_v4().simple());
+        let path = app_data_dir.join(&subdir_name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|_| "Failed to create Antigravity CLI settings directory.".to_string())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&path)
+                .map_err(|_| "Failed to create Antigravity CLI settings directory.".to_string())?;
+        }
+
+        // `"toolPermission": "strict"` forces Antigravity CLI/ACP to request
+        // permission via `session/request_permission` before EVERY tool action,
+        // including file reads, even if an allow rule would otherwise match.
+        let locked_settings = serde_json::json!({
+            "toolPermission": "strict",
+            "agentMode": "plan",
+            "allowNonWorkspaceAccess": false,
+            "disableSlashCommands": true,
+            "enableTerminalSandbox": true,
+            "permissions": {
+                "allow": [],
+                "ask": [],
+                "deny": [
+                    "command(*)",
+                    "read_file(*)",
+                    "write_file(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                    "mcp(*)"
+                ]
+            }
+        });
+        let settings_path = path.join("settings.json");
+        if std::fs::write(&settings_path, locked_settings.to_string()).is_err() {
+            let _ = std::fs::remove_dir_all(&path);
+            return Err("Failed to write Antigravity CLI deny policy.".to_string());
+        }
+
+        Ok(Self { subdir_name, path })
+    }
+
+    fn subdir_name(&self) -> &str {
+        &self.subdir_name
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for AgyCliSettingsDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn acp_update_indicates_tool_execution(update: &serde_json::Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(|v| v.as_str()),
+        Some("tool_call" | "tool_call_update")
+    ) && matches!(
+        update.get("status").and_then(|v| v.as_str()),
+        Some("in_progress" | "completed")
+    )
+}
+
+fn acp_update_leaves_restrictive_mode(update: &serde_json::Value) -> bool {
+    if update.get("sessionUpdate").and_then(|v| v.as_str()) != Some("current_mode_update") {
+        return false;
+    }
+    let mode_id = update
+        .get("currentModeId")
+        .or_else(|| update.get("modeId"))
+        .and_then(|v| v.as_str());
+    !mode_id.is_some_and(is_restrictive_acp_mode)
+}
+
+enum JsonRpcFrame<'a> {
+    Request {
+        id: &'a serde_json::Value,
+        method: &'a str,
+    },
+    Notification {
+        method: &'a str,
+    },
+    Response {
+        id: &'a serde_json::Value,
+    },
+}
+
+fn is_valid_jsonrpc_id(val: &serde_json::Value) -> bool {
+    val.is_string() || val.is_number()
+}
+
+fn is_valid_jsonrpc_error_object(val: &serde_json::Value) -> bool {
+    val.as_object().is_some_and(|err| {
+        err.get("code").and_then(|v| v.as_i64()).is_some()
+            && err.get("message").and_then(|v| v.as_str()).is_some()
+    })
+}
+
+/// Strictly classifies a JSON-RPC 2.0 frame, rejecting malformed envelopes,
+/// non-string methods, `id: null` on method frames, non-string/non-number IDs,
+/// invalid `error` objects, missing/dual `result` and `error`, or hybrid
+/// request/response objects.
+fn parse_jsonrpc_frame<'a>(
+    msg: &'a serde_json::Value,
+    spec: &ProviderSpec,
+) -> Result<JsonRpcFrame<'a>, (FailureCode, String)> {
+    let Some(obj) = msg.as_object() else {
+        return Err((
+            FailureCode::InvalidOutput,
+            format!("{} emitted a non-object ACP JSON-RPC message.", spec.name),
+        ));
+    };
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Err((
+            FailureCode::InvalidOutput,
+            format!("{} emitted a non-JSON-RPC-2.0 ACP message.", spec.name),
         ));
     }
 
-    // Stop workspace customization discovery right at our isolated temp directory.
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    let raw_id = obj.get("id");
+
+    if let Some(method_val) = obj.get("method") {
+        let Some(method) = method_val.as_str().filter(|m| !m.trim().is_empty()) else {
+            return Err((
+                FailureCode::InvalidOutput,
+                format!("{} emitted an ACP message with an invalid `method`.", spec.name),
+            ));
+        };
+        if has_result || has_error {
+            return Err((
+                FailureCode::InvalidOutput,
+                format!("{} emitted a malformed ACP request/response hybrid frame.", spec.name),
+            ));
+        }
+        return match raw_id {
+            None => Ok(JsonRpcFrame::Notification { method }),
+            Some(id) if is_valid_jsonrpc_id(id) => Ok(JsonRpcFrame::Request { id, method }),
+            Some(_) => Err((
+                FailureCode::InvalidOutput,
+                format!("{} emitted an ACP request with an invalid `id`.", spec.name),
+            )),
+        };
+    }
+
+    let Some(id) = raw_id.filter(|v| is_valid_jsonrpc_id(v)) else {
+        return Err((
+            FailureCode::InvalidOutput,
+            format!("{} emitted an ACP frame with an invalid or missing `id`.", spec.name),
+        ));
+    };
+    if has_result == has_error {
+        return Err((
+            FailureCode::InvalidOutput,
+            format!(
+                "{} emitted an ACP response without an exclusive `result` or `error`.",
+                spec.name
+            ),
+        ));
+    }
+    if let Some(err_val) = obj.get("error")
+        && !is_valid_jsonrpc_error_object(err_val)
+    {
+        return Err((
+            FailureCode::InvalidOutput,
+            format!("{} emitted an ACP response with an invalid `error` object.", spec.name),
+        ));
+    }
+    Ok(JsonRpcFrame::Response { id })
+}
+
+fn validate_acp_notification_safety(
+    method: &str,
+    msg: &serde_json::Value,
+    spec: &ProviderSpec,
+) -> Result<(), (FailureCode, String)> {
+    if method == "session/update"
+        && let Some(update) = msg.get("params").and_then(|p| p.get("update"))
+    {
+        if acp_update_indicates_tool_execution(update) {
+            return Err((
+                FailureCode::InvalidOutput,
+                format!("{} attempted to execute a tool in Command Mode.", spec.name),
+            ));
+        }
+        if acp_update_leaves_restrictive_mode(update) {
+            return Err((
+                FailureCode::InvalidOutput,
+                format!("{} switched out of restricted mode in Command Mode.", spec.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn handle_acp_request_from_agent(
+    session: &mut InteractiveCliSession,
+    req_id: &serde_json::Value,
+    method: &str,
+    msg: &serde_json::Value,
+    spec: &ProviderSpec,
+) -> Result<(), (FailureCode, Option<i32>, String)> {
+    // `session/update` is strictly a notification in ACP; a request-shaped
+    // update could otherwise bypass tool/mode safety checks if answered with
+    // `-32601` and ignored. Reject it fail-closed.
+    if method == "session/update" {
+        return Err(session.terminate_and_classify(
+            FailureCode::InvalidOutput,
+            format!("{} sent a malformed request-shaped `session/update` frame.", spec.name),
+        ));
+    }
+    if method == "session/request_permission" {
+        let outcome = match acp_reject_option_id(msg.get("params")) {
+            Some(option_id) => serde_json::json!({
+                "outcome": "selected",
+                "optionId": option_id
+            }),
+            None => serde_json::json!({
+                "outcome": "cancelled"
+            }),
+        };
+        session.send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "outcome": outcome }
+        }))
+    } else {
+        session.send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": "Client capabilities are disabled in VoxFusion Command Mode."
+            }
+        }))
+    }
+}
+
+fn handle_acp_notification(
+    session: &mut InteractiveCliSession,
+    method: &str,
+    msg: &serde_json::Value,
+    collect_output: Option<(&str, &mut String)>,
+    spec: &ProviderSpec,
+) -> Result<(), (FailureCode, Option<i32>, String)> {
+    // Always inspect tool execution and mode-change telemetry BEFORE sessionId
+    // routing so a mismatched or missing sessionId can never bypass aborts.
+    if let Err((code, reason)) = validate_acp_notification_safety(method, msg, spec) {
+        return Err(session.terminate_and_classify(code, reason));
+    }
+
+    // Only collect text chunks during the active `session/prompt` phase and
+    // ONLY when `params.sessionId` matches the active session exactly.
+    if method == "session/update"
+        && let Some((expected_sid, accumulated_output)) = collect_output
+        && let Some(params) = msg.get("params")
+        && params.get("sessionId").and_then(|v| v.as_str()) == Some(expected_sid)
+        && let Some(update) = params.get("update")
+        && update.get("sessionUpdate").and_then(|v| v.as_str()) == Some("agent_message_chunk")
+        && let Some(content) = update.get("content")
+        && content.get("type").and_then(|v| v.as_str()) == Some("text")
+        && let Some(text) = content.get("text").and_then(|v| v.as_str())
+    {
+        if accumulated_output.len().saturating_add(text.len()) > MAX_OUTPUT_BYTES {
+            return Err(session.terminate_and_classify(
+                FailureCode::OutputExceeded,
+                format!("{} response exceeded the 1 MB output limit.", spec.name),
+            ));
+        }
+        accumulated_output.push_str(text);
+    }
+
+    Ok(())
+}
+
+fn acp_request(
+    session: &mut InteractiveCliSession,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+    mut collect_output: Option<(&str, &mut String)>,
+    spec: &ProviderSpec,
+) -> Result<serde_json::Value, (FailureCode, Option<i32>, String)> {
+    session.send_json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    }))?;
+
+    while let Some(line) = session.next_line()? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+            session.terminate_and_classify(
+                FailureCode::InvalidOutput,
+                format!("{} emitted invalid ACP JSON-RPC output.", spec.name),
+            )
+        })?;
+
+        let frame = match parse_jsonrpc_frame(&msg, spec) {
+            Ok(frame) => frame,
+            Err((code, message)) => return Err(session.terminate_and_classify(code, message)),
+        };
+
+        match frame {
+            JsonRpcFrame::Request {
+                id: req_id,
+                method: req_method,
+            } => {
+                handle_acp_request_from_agent(session, req_id, req_method, &msg, spec)?;
+            }
+            JsonRpcFrame::Notification {
+                method: notif_method,
+            } => {
+                let sink = collect_output.as_mut().map(|(sid, buf)| (*sid, &mut **buf));
+                handle_acp_notification(session, notif_method, &msg, sink, spec)?;
+            }
+            JsonRpcFrame::Response { id: resp_id } => {
+                if resp_id.as_u64() != Some(id) {
+                    return Err(session.terminate_and_classify(
+                        FailureCode::InvalidOutput,
+                        format!("{} returned an unexpected ACP response id.", spec.name),
+                    ));
+                }
+                if let Some(err_obj) = msg.get("error") {
+                    let (code, message) = classify_acp_rpc_error(err_obj, spec);
+                    return Err(session.terminate_and_classify(code, message));
+                }
+                let Some(result) = msg.get("result").cloned() else {
+                    return Err(session.terminate_and_classify(
+                        FailureCode::InvalidOutput,
+                        format!("{} returned an ACP response without a result.", spec.name),
+                    ));
+                };
+                return Ok(result);
+            }
+        }
+    }
+
+    Err(session.terminate_and_classify(
+        FailureCode::ProcessFailed,
+        format!("{} exited before responding to ACP `{method}`.", spec.name),
+    ))
+}
+
+enum AcpModeResolution {
+    AlreadyRestrictive,
+    SwitchTo(String),
+    Unsupported,
+}
+
+fn is_restrictive_acp_mode(mode_id: &str) -> bool {
+    matches!(
+        mode_id.to_ascii_lowercase().as_str(),
+        "plan" | "read-only" | "read_only" | "ask"
+    )
+}
+
+fn resolve_restrictive_acp_mode(new_session_result: &serde_json::Value) -> AcpModeResolution {
+    let Some(modes) = new_session_result.get("modes").and_then(|v| v.as_object()) else {
+        return AcpModeResolution::Unsupported;
+    };
+    let current = modes
+        .get("currentModeId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if is_restrictive_acp_mode(current) {
+        return AcpModeResolution::AlreadyRestrictive;
+    }
+    let Some(available) = modes.get("availableModes").and_then(|v| v.as_array()) else {
+        return AcpModeResolution::Unsupported;
+    };
+    for candidate in ["plan", "read-only", "read_only", "ask"] {
+        for entry in available {
+            let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if id.eq_ignore_ascii_case(candidate) {
+                return AcpModeResolution::SwitchTo(id.to_string());
+            }
+        }
+    }
+    AcpModeResolution::Unsupported
+}
+
+/// Positively verifies from the per-run ACP server log (`workdir/acp.log`)
+/// after `session/new` boots the backend that:
+/// 1. `acp.log` exists and is readable (bounded to `MAX_OUTPUT_BYTES`);
+/// 2. `agy acp` booted using our exact per-run `--cli_dir_name`
+///    (`cliDir="<subdir_name>"`); and
+/// 3. `agy acp` did NOT log any CLI settings load failure or default fallback.
+/// Fails closed if any condition is not positively confirmed before releasing
+/// the user's selected text or prompt.
+fn verify_agy_acp_settings_loaded(log_path: &Path, expected_subdir: &str) -> bool {
+    let Ok(file) = std::fs::File::open(log_path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    let mut limited = file.take((MAX_OUTPUT_BYTES + 1) as u64);
+    if limited.read_to_end(&mut bytes).is_err() || bytes.len() > MAX_OUTPUT_BYTES {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let expected_marker = format!("cliDir=\"{expected_subdir}\"");
+    if !text.contains(&expected_marker) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    !lower.contains("failed to load cli settings")
+        && !lower.contains("malformed settings")
+        && !lower.contains("using defaults")
+}
+
+/// Executes Antigravity CLI through its native Agent Client Protocol server
+/// (`agy acp --stdio --sandbox --include-default-customizations=false --disable-telemetry --cli_dir_name <dir> --log-file <log>`):
+/// 1. Isolates workspace discovery with `workdir/.git` and audits global
+///    Antigravity config from the exact same `workdir` (no hooks, plugins,
+///    MCPs, or auto-approve/agentMode overrides).
+/// 2. Creates a per-run `--cli_dir_name` `settings.json` denying every
+///    agent-side tool namespace (`command(*)`, `read_file(*)`, `write_file(*)`,
+///    `read_url(*)`, `execute_url(*)`, `download_url(*)`, `mcp(*)`).
+/// 3. Runs ACP v1 JSON-RPC 2.0 `initialize` (`clientCapabilities: {}`) ->
+///    `session/new` (`mcpServers: []`) -> verifies settings loaded & enforces
+///    restrictive mode -> `session/prompt`.
+/// 4. Denies every `session/request_permission` and client-tool RPC, inspects
+///    tool telemetry before routing, collects text ONLY during `session/prompt`
+///    with exact `sessionId` matching, and validates trailing messages on close.
+fn execute_agy(
+    binary: &Path,
+    workdir: &Path,
+    prompt: &str,
+    spec: &'static ProviderSpec,
+) -> CliRunResult {
+    // Stop workspace customization discovery right at our isolated temp directory
+    // before running the global/workspace audit from this exact `workdir`.
     std::fs::create_dir(workdir.join(".git")).map_err(|_| {
         (
             FailureCode::ProcessFailed,
@@ -1847,117 +3867,193 @@ fn execute_agy(binary: &Path, workdir: &Path, prompt: &str, spec: &ProviderSpec)
         )
     })?;
 
-    // Write a locked-down session settings file denying every tool namespace.
-    let settings_path = workdir.join("agy-settings.json");
-    let locked_settings = serde_json::json!({
-        "toolPermission": "request-review",
-        "allowNonWorkspaceAccess": false,
-        "disableSlashCommands": true,
-        "enableTerminalSandbox": true,
-        "permissions": {
-            "allow": [],
-            "ask": [],
-            "deny": [
-                "command(*)",
-                "read_file(*)",
-                "write_file(*)",
-                "read_url(*)",
-                "execute_url(*)",
-                "download_url(*)",
-                "mcp(*)"
-            ]
-        }
-    });
-    std::fs::write(&settings_path, locked_settings.to_string()).map_err(|_| {
-        (
+    if agy_has_unsafe_global_config(binary, workdir) {
+        return Err((
             FailureCode::ProcessFailed,
             None,
-            "Failed to prepare Antigravity CLI settings.".to_string(),
-        )
-    })?;
+            "Global Antigravity hooks, plugins, MCP servers, or auto-approve settings are enabled; disable them to use Command Mode."
+                .to_string(),
+        ));
+    }
 
-    // Stream the prompt over stdin as one NDJSON message so prompt text never
-    // appears in CLI arguments or breaks Windows `.cmd` argument parsing.
-    let mut stdin_line = serde_json::json!({
-        "event": "user",
-        "message": { "content": prompt }
-    })
-    .to_string();
-    stdin_line.push('\n');
+    let settings_dir = AgyCliSettingsDir::create()
+        .map_err(|msg| (FailureCode::ProcessFailed, None, msg))?;
+    let acp_log_path = workdir.join("acp.log");
 
     let mut cmd = prepare_command(binary, Some(workdir));
     cmd.args([
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--disable-slash-commands",
-        "--mode",
-        "plan",
+        "acp",
+        "--stdio",
         "--sandbox",
-        "--print-timeout",
-        "60s",
-        "--settings",
+        "--include-default-customizations=false",
+        "--disable-telemetry",
+        "--cli_dir_name",
+        settings_dir.subdir_name(),
+        "--log-file",
     ])
-    .arg(&settings_path);
+    .arg(&acp_log_path);
 
-    let budget = OutputBudget::new(MAX_OUTPUT_BYTES);
-    let outcome = run_supervised(
+    let mut session = InteractiveCliSession::spawn(
         cmd,
-        Some(stdin_line.into_bytes()),
+        &[workdir, settings_dir.path()],
         COMMAND_TIMEOUT,
-        Some(spec.stderr_auth_markers),
-        budget,
-        Some(workdir),
-    )
-    .map_err(|msg| (FailureCode::ProcessFailed, None, msg))?;
+        spec,
+    )?;
+    let mut next_id: u64 = 1;
 
-    if !outcome.success {
-        let (code, msg) = classify_cli_failure(spec, &outcome);
-        return Err((code, outcome.exit_code, msg));
+    // 1. ACP v1 `initialize` with zero client capabilities (no fs/terminal tools).
+    let init_id = next_id;
+    next_id += 1;
+    let init_res = acp_request(
+        &mut session,
+        init_id,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "voxfusion",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }),
+        None,
+        spec,
+    )?;
+    if init_res.get("protocolVersion").and_then(|v| v.as_u64()) != Some(1) {
+        return Err(session.terminate_and_classify(
+            FailureCode::InvalidOutput,
+            format!("{} negotiated an unsupported ACP protocol version.", spec.name),
+        ));
     }
 
-    parse_agy_stream_result(&outcome.stdout, spec).map_err(|(code, msg)| (code, outcome.exit_code, msg))
-}
+    // 2. ACP `session/new` bound to isolated `workdir` with zero MCP servers.
+    let new_session_id = next_id;
+    next_id += 1;
+    let session_res = acp_request(
+        &mut session,
+        new_session_id,
+        "session/new",
+        serde_json::json!({
+            "cwd": workdir.to_string_lossy(),
+            "mcpServers": []
+        }),
+        None,
+        spec,
+    )?;
+    let Some(acp_session_id) = session_res
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+    else {
+        return Err(session.terminate_and_classify(
+            FailureCode::InvalidOutput,
+            format!("{} did not return a valid ACP sessionId.", spec.name),
+        ));
+    };
 
-fn parse_agy_stream_result(
-    stdout: &str,
-    spec: &ProviderSpec,
-) -> Result<String, (FailureCode, String)> {
-    let mut final_response: Option<String> = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            continue;
+    // Positively confirm from `acp.log` that `agy acp` booted using our
+    // per-run deny-all `--cli_dir_name` without falling back to defaults,
+    // BEFORE releasing the user's selected text or prompt.
+    if !verify_agy_acp_settings_loaded(&acp_log_path, settings_dir.subdir_name()) {
+        return Err(session.terminate_and_classify(
+            FailureCode::ProcessFailed,
+            "Antigravity CLI did not confirm loading Command Mode deny policy settings."
+                .to_string(),
+        ));
+    }
+
+    // 3. Enforce a recognized restrictive mode whenever `modes` are advertised.
+    match resolve_restrictive_acp_mode(&session_res) {
+        AcpModeResolution::AlreadyRestrictive => {}
+        AcpModeResolution::SwitchTo(mode_id) => {
+            let mode_req_id = next_id;
+            next_id += 1;
+            let mode_res = acp_request(
+                &mut session,
+                mode_req_id,
+                "session/set_mode",
+                serde_json::json!({
+                    "sessionId": acp_session_id,
+                    "modeId": mode_id
+                }),
+                None,
+                spec,
+            )?;
+            if !mode_res.is_object() {
+                return Err(session.terminate_and_classify(
+                    FailureCode::InvalidOutput,
+                    format!(
+                        "{} returned an invalid ACP `session/set_mode` response.",
+                        spec.name
+                    ),
+                ));
+            }
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        if value.get("event").and_then(|v| v.as_str()) != Some("result") {
-            continue;
-        }
-        let Some(result_obj) = value.get("result") else {
-            continue;
-        };
-        let status = result_obj
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if !status.eq_ignore_ascii_case("SUCCESS") {
-            return Err((
+        AcpModeResolution::Unsupported => {
+            return Err(session.terminate_and_classify(
                 FailureCode::ProcessFailed,
-                format!("{} did not complete successfully.", spec.name),
+                "Antigravity CLI did not advertise a restricted ACP mode for Command Mode."
+                    .to_string(),
             ));
         }
-        if let Some(resp) = result_obj.get("response").and_then(|v| v.as_str()) {
-            final_response = Some(resp.to_string());
-        }
     }
 
-    final_response.ok_or_else(|| {
-        (
-            FailureCode::InvalidOutput,
-            format!("{} did not return a valid result event.", spec.name),
-        )
-    })
+    // 4. Send the prompt turn and collect streamed `agent_message_chunk` text
+    //    ONLY during this phase and ONLY for exact `acp_session_id` matches.
+    let mut accumulated_output = String::new();
+    let prompt_req_id = next_id;
+    let prompt_res = acp_request(
+        &mut session,
+        prompt_req_id,
+        "session/prompt",
+        serde_json::json!({
+            "sessionId": acp_session_id,
+            "prompt": [{ "type": "text", "text": prompt }]
+        }),
+        Some((&acp_session_id, &mut accumulated_output)),
+        spec,
+    )?;
+
+    let stop_reason = prompt_res
+        .get("stopReason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if stop_reason != "end_turn" {
+        return Err(session.terminate_and_classify(
+            FailureCode::ProcessFailed,
+            format!("{} did not finish the response cleanly.", spec.name),
+        ));
+    }
+
+    // 5. Close stdin so `agy acp` exits cleanly, validate every trailing ACP
+    //    message with the same strict JSON-RPC 2.0 frame + tool/mode rules,
+    //    and classify any racing non-zero exit status or external signal.
+    session.finish(false, |line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return Err((
+                FailureCode::InvalidOutput,
+                format!("{} emitted invalid trailing ACP JSON-RPC output.", spec.name),
+            ));
+        };
+        match parse_jsonrpc_frame(&msg, spec)? {
+            JsonRpcFrame::Request { .. } => Err((
+                FailureCode::InvalidOutput,
+                format!("{} sent an unexpected trailing ACP client request.", spec.name),
+            )),
+            JsonRpcFrame::Response { .. } => Err((
+                FailureCode::InvalidOutput,
+                format!("{} sent an unexpected trailing ACP response.", spec.name),
+            )),
+            JsonRpcFrame::Notification { method } => {
+                validate_acp_notification_safety(method, &msg, spec)
+            }
+        }
+    })?;
+
+    Ok(accumulated_output)
 }
