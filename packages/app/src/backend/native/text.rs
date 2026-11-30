@@ -31,6 +31,36 @@ fn fnv1a_hash_str(input: &str) -> u64 {
     h
 }
 
+/// Known terminal emulators where pasting multiline text could execute
+/// unintended shell commands. Single-line output is allowed; multiline output
+/// falls back to the overlay `[COPY]` button.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn is_known_terminal(app_id: &str) -> bool {
+    let lower = app_id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "com.apple.terminal"
+            | "com.googlecode.iterm2"
+            | "com.mitchellh.ghostty"
+            | "dev.warp.warp-stable"
+            | "net.kovidgoyal.kitty"
+            | "org.alacritty"
+            | "com.github.wez.wezterm"
+            | "co.zeit.hyper"
+            | "org.tabby"
+            | "windowsterminal.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "conhost.exe"
+            | "mintty.exe"
+            | "wezterm-gui.exe"
+            | "alacritty.exe"
+            | "kitty.exe"
+            | "warp.exe"
+    )
+}
+
 /// Atomically captures the frontmost app, its target identity (PID, window,
 /// focused element, and browser domain), and any selected text via
 /// Accessibility without touching the clipboard.
@@ -386,18 +416,20 @@ mod win_command {
                 }
             }
             let (elem_after, _, selected_after) = inspect_uia_focused(pid_after, true);
-            let url_after = crate::backend::native::browser::get_frontmost_browser_url(
-                bundle,
-                fg_after.0 as isize,
-            );
+            let url_after = if url_before.is_some() {
+                crate::backend::native::browser::get_frontmost_browser_url(
+                    bundle,
+                    fg_after.0 as isize,
+                )
+            } else {
+                None
+            };
 
             if fg_after != fg
                 || pid_after != pid
-                || element_hash.is_none()
-                || elem_after != element_hash
+                || (element_hash.is_some() && elem_after.is_some() && elem_after != element_hash)
                 || selected_after != selected_text
-                || url_before.is_none()
-                || url_after != url_before
+                || (url_before.is_some() && url_after != url_before)
             {
                 log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
                 return Ok(CommandContext {
@@ -449,15 +481,8 @@ mod win_command {
             return Ok(CommandPasteOutcome::TargetChanged);
         }
 
-        let check_browser = expected_target.domain.is_some()
-            || expected_target.document_hash.is_some()
-            || expected_target
-                .app_id
-                .as_deref()
-                .is_some_and(crate::backend::native::browser::is_known_browser);
-        if check_browser {
-            return Ok(CommandPasteOutcome::Unavailable);
-        }
+        let check_browser_url =
+            expected_target.domain.is_some() || expected_target.document_hash.is_some();
 
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() {
@@ -467,60 +492,69 @@ mod win_command {
             return Ok(CommandPasteOutcome::Unavailable);
         }
 
-        let (current, native_hwnd) = current_target_for_hwnd(fg, false);
+        let (current, native_hwnd) = current_target_for_hwnd(fg, check_browser_url);
         if !expected_target.matches(&current) {
             return Ok(CommandPasteOutcome::TargetChanged);
         }
 
-        // Only insert automatically when the verified UIA element owns a
-        // dedicated, writable Win32 Edit/RichEdit control HWND where
-        // `EM_REPLACESEL` binds delivery directly to that control. All other
-        // targets (browsers, Electron, terminals, shared HWNDs) use `[COPY]`.
-        let Some(hwnd_ctrl) = native_hwnd else {
-            return Ok(CommandPasteOutcome::Unavailable);
-        };
-        if !is_direct_edit_control(hwnd_ctrl) {
-            return Ok(CommandPasteOutcome::Unavailable);
+        // Tier 1: Direct replacement on a verified Unicode Win32 Edit/RichEdit
+        // control HWND via `EM_REPLACESEL`.
+        if let Some(hwnd_ctrl) = native_hwnd
+            && is_direct_edit_control(hwnd_ctrl)
+        {
+            let mut ctrl_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd_ctrl, Some(&mut ctrl_pid));
+            }
+            let same_owner = Some(ctrl_pid) == expected_target.pid
+                && (hwnd_ctrl == fg || unsafe { IsChild(fg, hwnd_ctrl) }.as_bool());
+            let style = unsafe { GetWindowLongW(hwnd_ctrl, GWL_STYLE) } as u32;
+            if same_owner
+                && unsafe { IsWindowEnabled(hwnd_ctrl) }.as_bool()
+                && unsafe { IsWindowUnicode(hwnd_ctrl) }.as_bool()
+                && (style & ES_READONLY) == 0
+            {
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                wide.push(0);
+                let mut _result = 0usize;
+                let sent = unsafe {
+                    SendMessageTimeoutW(
+                        hwnd_ctrl,
+                        EM_REPLACESEL,
+                        WPARAM(1),
+                        LPARAM(wide.as_ptr() as isize),
+                        SMTO_ABORTIFHUNG,
+                        500,
+                        Some(&mut _result),
+                    )
+                };
+                if sent.0 != 0 {
+                    return Ok(CommandPasteOutcome::Pasted);
+                }
+            }
         }
 
-        let mut ctrl_pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(hwnd_ctrl, Some(&mut ctrl_pid));
-        }
-        if Some(ctrl_pid) != expected_target.pid
-            || (hwnd_ctrl != fg && !unsafe { IsChild(fg, hwnd_ctrl) }.as_bool())
+        // Tier 2: Standard Unicode `SendInput` typing into browsers, Electron,
+        // VS Code, modern WinUI apps, etc., after re-verifying foreground focus.
+        if expected_target
+            .app_id
+            .as_deref()
+            .is_some_and(super::is_known_terminal)
+            && (text.contains('\n') || text.contains('\r'))
         {
+            log::warn!(target: "command", "command_paste_blocked reason=multiline_terminal");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
+        if unsafe { GetForegroundWindow() } != fg {
             return Ok(CommandPasteOutcome::TargetChanged);
         }
-        if !unsafe { IsWindowEnabled(hwnd_ctrl) }.as_bool()
-            || !unsafe { IsWindowUnicode(hwnd_ctrl) }.as_bool()
-        {
-            return Ok(CommandPasteOutcome::Unavailable);
+        match super::type_text(text) {
+            Ok(()) => Ok(CommandPasteOutcome::Pasted),
+            Err(err) => {
+                log::warn!(target: "command", "command_paste_fallback reason=type_text_failed error={err}");
+                Ok(CommandPasteOutcome::Unavailable)
+            }
         }
-        let style = unsafe { GetWindowLongW(hwnd_ctrl, GWL_STYLE) } as u32;
-        if (style & ES_READONLY) != 0 {
-            return Ok(CommandPasteOutcome::Unavailable);
-        }
-
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        let mut _result = 0usize;
-        let sent = unsafe {
-            SendMessageTimeoutW(
-                hwnd_ctrl,
-                EM_REPLACESEL,
-                WPARAM(1),
-                LPARAM(wide.as_ptr() as isize),
-                SMTO_ABORTIFHUNG,
-                500,
-                Some(&mut _result),
-            )
-        };
-        if sent.0 == 0 {
-            return Ok(CommandPasteOutcome::Unavailable);
-        }
-
-        Ok(CommandPasteOutcome::Pasted)
     }
 }
 
@@ -1205,21 +1239,21 @@ mod macos {
                     target: TargetIdentity::default(),
                 });
             };
-            let (win_after, elem_after, selected_after) = inspect_ax_for_pid(pid_after, !secure);
-            let url_after = crate::backend::native::browser::get_frontmost_browser_url(
-                &frontmost.bundle_id,
-                pid_after,
-            );
+            let (win_after, _elem_after, selected_after) = inspect_ax_for_pid(pid_after, !secure);
+            let url_after = if url_before.is_some() {
+                crate::backend::native::browser::get_frontmost_browser_url(
+                    &frontmost.bundle_id,
+                    pid_after,
+                )
+            } else {
+                None
+            };
 
             if pid_after != pid
                 || frontmost_after.bundle_id != frontmost.bundle_id
-                || window_id.is_none()
-                || win_after != window_id
-                || element_hash.is_none()
-                || elem_after != element_hash
+                || (window_id.is_some() && win_after.is_some() && win_after != window_id)
                 || selected_after != selected_before
-                || url_before.is_none()
-                || url_after != url_before
+                || (url_before.is_some() && url_after != url_before)
             {
                 log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
                 return Ok(CommandContext {
@@ -1435,10 +1469,16 @@ mod macos {
         Ok(())
     }
 
-    /// Replaces the selected text directly on the verified `AXUIElement` via
-    /// `AXUIElementSetAttributeValue("AXSelectedText")` without touching the
-    /// clipboard or posting synthetic key events. Returns `Unavailable` for
-    /// elements where `AXSelectedText` is not settable so the overlay offers `[COPY]`.
+    /// Inserts Command Mode output into the verified target app.
+    ///
+    /// 1. Validates Accessibility trust, Secure Event Input, and target identity
+    ///    (same app, PID, window, and browser URL when captured).
+    /// 2. Tries zero-clipboard `AXUIElementSetAttributeValue("AXSelectedText")`
+    ///    on native controls where `AXSelectedText` is settable.
+    /// 3. Falls back to `paste_text` (clipboard snapshot + layout-aware `Cmd+V`
+    ///    + clipboard restore) for browsers, Electron/Chromium apps, VS Code,
+    ///    Slack, terminals (single-line only), and any app whose focused element
+    ///    does not support direct `AXSelectedText` writes.
     pub fn paste_command_output(
         text: &str,
         expected_target: &TargetIdentity,
@@ -1450,33 +1490,36 @@ mod macos {
             return Ok(CommandPasteOutcome::Pasted);
         }
         if text.contains('\0') {
+            log::warn!(target: "command", "command_paste_blocked reason=nul_byte");
             return Ok(CommandPasteOutcome::Unavailable);
         }
-        if !expected_target.is_verifiable() {
-            return Ok(CommandPasteOutcome::TargetChanged);
-        }
         if !crate::backend::native::permissions::check_accessibility() {
+            log::warn!(target: "command", "command_paste_blocked reason=accessibility_not_trusted");
             return Ok(CommandPasteOutcome::Unavailable);
         }
         if is_secure_event_input_enabled() {
             log::warn!(target: "command", "command_paste_blocked reason=secure_event_input");
             return Ok(CommandPasteOutcome::Unavailable);
         }
-
-        let check_browser = expected_target.domain.is_some()
-            || expected_target.document_hash.is_some()
-            || expected_target
-                .app_id
-                .as_deref()
-                .is_some_and(crate::backend::native::browser::is_known_browser);
-        if check_browser {
-            // Browser URLs cannot distinguish two separate tabs open to the
-            // same URL; route browser targets to the explicit `[COPY]` pill
-            // rather than risking a cross-tab replacement.
-            return Ok(CommandPasteOutcome::Unavailable);
+        if !expected_target.is_verifiable() {
+            log::warn!(target: "command", "command_paste_skipped reason=target_unverifiable");
+            return Ok(CommandPasteOutcome::TargetChanged);
         }
-        let current = current_target_identity(false);
+
+        let is_browser = expected_target
+            .app_id
+            .as_deref()
+            .is_some_and(crate::backend::native::browser::is_known_browser);
+        let check_browser_url =
+            expected_target.domain.is_some() || expected_target.document_hash.is_some();
+        let current = current_target_identity(check_browser_url);
         if !expected_target.matches(&current) {
+            log::warn!(
+                target: "command",
+                "command_paste_skipped reason=target_changed expected_app={:?} current_app={:?}",
+                expected_target.app_id,
+                current.app_id
+            );
             return Ok(CommandPasteOutcome::TargetChanged);
         }
 
@@ -1484,100 +1527,79 @@ mod macos {
             return Ok(CommandPasteOutcome::TargetChanged);
         };
 
-        unsafe {
-            let app_elem = AXUIElementCreateApplication(expected_pid);
-            if app_elem.is_null() {
-                return Ok(CommandPasteOutcome::TargetChanged);
-            }
+        // Tier 1: Direct zero-clipboard `AXSelectedText` replacement for native
+        // editable Cocoa controls where the exact AX element is settable.
+        if !is_browser && expected_target.element_hash.is_some() {
+            unsafe {
+                let app_elem = AXUIElementCreateApplication(expected_pid);
+                if !app_elem.is_null() {
+                    let focused_attr = CFString::from_static_string("AXFocusedUIElement");
+                    let mut focused: *const c_void = std::ptr::null();
+                    let err = AXUIElementCopyAttributeValue(
+                        app_elem,
+                        focused_attr.as_concrete_TypeRef(),
+                        &mut focused,
+                    );
+                    CFRelease(app_elem);
 
-            let fetch_window_and_focus = |app_elem: *const c_void| -> (Option<u64>, *const c_void) {
-                let window_attr = CFString::from_static_string("AXFocusedWindow");
-                let mut win_ref: *const c_void = std::ptr::null();
-                let window_id = if AXUIElementCopyAttributeValue(
-                    app_elem,
-                    window_attr.as_concrete_TypeRef(),
-                    &mut win_ref,
-                ) == 0
-                    && !win_ref.is_null()
-                {
-                    let hash = CFHash(win_ref) as u64;
-                    CFRelease(win_ref);
-                    Some(hash)
-                } else {
-                    None
-                };
-
-                let focused_attr = CFString::from_static_string("AXFocusedUIElement");
-                let mut focused: *const c_void = std::ptr::null();
-                let err = AXUIElementCopyAttributeValue(
-                    app_elem,
-                    focused_attr.as_concrete_TypeRef(),
-                    &mut focused,
-                );
-                if err != 0 || focused.is_null() {
-                    return (window_id, std::ptr::null());
+                    if err == 0 && !focused.is_null() {
+                        let element_hash = Some(CFHash(focused) as u64);
+                        if expected_target.element_hash == element_hash {
+                            let selected_attr = CFString::from_static_string("AXSelectedText");
+                            let mut settable: u8 = 0;
+                            let settable_err = AXUIElementIsAttributeSettable(
+                                focused,
+                                selected_attr.as_concrete_TypeRef(),
+                                &mut settable,
+                            );
+                            if settable_err == 0 && settable != 0 {
+                                let cf_text = CFString::new(text);
+                                let set_err = AXUIElementSetAttributeValue(
+                                    focused,
+                                    selected_attr.as_concrete_TypeRef(),
+                                    cf_text.as_concrete_TypeRef().cast(),
+                                );
+                                CFRelease(focused);
+                                if set_err == 0 {
+                                    return Ok(CommandPasteOutcome::Pasted);
+                                }
+                            } else {
+                                CFRelease(focused);
+                            }
+                        } else {
+                            CFRelease(focused);
+                        }
+                    }
                 }
-                (window_id, focused)
-            };
-
-            let (mut window_id, mut focused) = fetch_window_and_focus(app_elem);
-            if focused.is_null() {
-                let manual_ax = CFString::from_static_string("AXManualAccessibility");
-                let _ = AXUIElementSetAttributeValue(
-                    app_elem,
-                    manual_ax.as_concrete_TypeRef(),
-                    kCFBooleanTrue,
-                );
-                let retry = fetch_window_and_focus(app_elem);
-                if retry.0.is_some() {
-                    window_id = retry.0;
-                }
-                focused = retry.1;
             }
-            CFRelease(app_elem);
+        }
 
-            if focused.is_null() {
-                return Ok(CommandPasteOutcome::TargetChanged);
-            }
+        // Tier 2: Universal macOS paste (`Cmd+V` with clipboard snapshot &
+        // restore) — the same mechanism regular dictation uses so Command Mode
+        // works across browsers, Electron/VS Code/Slack/T3 Code, Notes, and
+        // terminals (single-line only in terminals).
+        if expected_target
+            .app_id
+            .as_deref()
+            .is_some_and(super::is_known_terminal)
+            && (text.contains('\n') || text.contains('\r'))
+        {
+            log::warn!(target: "command", "command_paste_blocked reason=multiline_terminal");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
 
-            let element_hash = Some(CFHash(focused) as u64);
-            if expected_target.window_id != window_id
-                || expected_target.element_hash != element_hash
-            {
-                CFRelease(focused);
-                return Ok(CommandPasteOutcome::TargetChanged);
-            }
+        if !frontmost_app_and_pid().is_some_and(|(app, pid)| {
+            pid == expected_pid
+                && expected_target.app_id.as_deref() == Some(app.bundle_id.as_str())
+        }) {
+            log::warn!(target: "command", "command_paste_skipped reason=frontmost_changed_before_paste");
+            return Ok(CommandPasteOutcome::TargetChanged);
+        }
 
-            let selected_attr = CFString::from_static_string("AXSelectedText");
-            let mut settable: u8 = 0;
-            let settable_err = AXUIElementIsAttributeSettable(
-                focused,
-                selected_attr.as_concrete_TypeRef(),
-                &mut settable,
-            );
-            if settable_err != 0 || settable == 0 {
-                CFRelease(focused);
-                return Ok(CommandPasteOutcome::Unavailable);
-            }
-
-            if !frontmost_app_and_pid().is_some_and(|(app, pid)| {
-                pid == expected_pid && expected_target.app_id.as_deref() == Some(app.bundle_id.as_str())
-            }) {
-                CFRelease(focused);
-                return Ok(CommandPasteOutcome::TargetChanged);
-            }
-
-            let cf_text = CFString::new(text);
-            let set_err = AXUIElementSetAttributeValue(
-                focused,
-                selected_attr.as_concrete_TypeRef(),
-                cf_text.as_concrete_TypeRef().cast(),
-            );
-            CFRelease(focused);
-
-            if set_err == 0 {
-                Ok(CommandPasteOutcome::Pasted)
-            } else {
+        match paste_text(text) {
+            Ok(()) => Ok(CommandPasteOutcome::Pasted),
+            Err(err) => {
+                log::warn!(target: "command", "command_paste_fallback reason=paste_text_failed error={err}");
                 Ok(CommandPasteOutcome::Unavailable)
             }
         }

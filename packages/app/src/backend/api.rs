@@ -272,29 +272,38 @@ pub struct TargetIdentity {
 }
 
 impl TargetIdentity {
-    /// Returns true only when we captured a concrete app, process, window, AND
-    /// focused UI element identity that can be verified at paste time.
+    /// Returns true when we captured a concrete app bundle/executable ID and
+    /// process ID that can be verified at paste time.
     pub fn is_verifiable(&self) -> bool {
-        self.pid.is_some()
-            && self.app_id.is_some()
-            && self.window_id.is_some()
-            && self.element_hash.is_some()
+        self.pid.is_some() && self.app_id.is_some()
     }
 
-    /// Returns true ONLY when both targets are verifiable and point to the exact
-    /// same app, process, window, focused UI element, browser domain, and
-    /// active document hash. An unknown or incomplete target NEVER permits
-    /// automatic insertion.
+    /// Returns true when both targets are verifiable and still point to the
+    /// same app and process, plus the same window, browser domain, and document
+    /// URL whenever those fields were captured on both sides.
     pub fn matches(&self, current: &TargetIdentity) -> bool {
         if !self.is_verifiable() || !current.is_verifiable() {
             return false;
         }
-        self.pid == current.pid
-            && self.app_id == current.app_id
-            && self.window_id == current.window_id
-            && self.element_hash == current.element_hash
-            && self.domain == current.domain
-            && self.document_hash == current.document_hash
+        if self.pid != current.pid || self.app_id != current.app_id {
+            return false;
+        }
+        if let (Some(expected_win), Some(current_win)) = (self.window_id, current.window_id)
+            && expected_win != current_win
+        {
+            return false;
+        }
+        if let (Some(expected_domain), Some(current_domain)) = (&self.domain, &current.domain)
+            && expected_domain != current_domain
+        {
+            return false;
+        }
+        if let (Some(expected_doc), Some(current_doc)) = (self.document_hash, current.document_hash)
+            && expected_doc != current_doc
+        {
+            return false;
+        }
+        true
     }
 }
 
