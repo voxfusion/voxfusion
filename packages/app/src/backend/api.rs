@@ -140,6 +140,196 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
+/// Availability of an installed local AI CLI used by Command Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandCliStatus {
+    Ready,
+    NeedsAuth,
+    /// Installed, but this version cannot run in a restricted text-only mode
+    /// safely (for example missing tool/hook/MCP isolation flags).
+    Unavailable,
+    NotInstalled,
+}
+
+/// One local AI CLI provider (`claude`, `codex`, `agy`) discovered on the user's PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub status: CommandCliStatus,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Resolves which provider should handle a Command Mode request.
+///
+/// Shared between `CommandPage` and backend execution so both agree:
+/// - `None` (Auto) picks the first `Ready` CLI.
+/// - `Some(id)` (explicit user choice) strictly uses that provider and NEVER
+///   silently redirects selected text to a different vendor if the pinned CLI
+///   is signed out, unavailable, or uninstalled.
+pub fn resolve_command_provider<'a>(
+    preferred_id: Option<&str>,
+    providers: &'a [CommandProviderInfo],
+) -> Result<&'a CommandProviderInfo, String> {
+    let explicit = preferred_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("auto"));
+
+    if let Some(id) = explicit {
+        let provider = providers
+            .iter()
+            .find(|info| info.id.eq_ignore_ascii_case(id))
+            .ok_or_else(|| format!("Unknown Command Mode CLI: {id}"))?;
+        return match provider.status {
+            CommandCliStatus::Ready => Ok(provider),
+            CommandCliStatus::NeedsAuth => Err(format!(
+                "{} is not signed in. {}",
+                provider.name,
+                provider
+                    .detail
+                    .as_deref()
+                    .unwrap_or("Sign in via Terminal first.")
+            )),
+            CommandCliStatus::Unavailable => Err(format!(
+                "{} cannot run in text-only mode. {}",
+                provider.name,
+                provider
+                    .detail
+                    .as_deref()
+                    .unwrap_or("Update the CLI or choose another provider.")
+            )),
+            CommandCliStatus::NotInstalled => Err(format!(
+                "{} (`{}`) is not installed on this PC.",
+                provider.name, provider.command
+            )),
+        };
+    }
+
+    if let Some(ready) = providers
+        .iter()
+        .find(|info| info.status == CommandCliStatus::Ready)
+    {
+        return Ok(ready);
+    }
+
+    if let Some(needs_auth) = providers
+        .iter()
+        .find(|info| info.status == CommandCliStatus::NeedsAuth)
+    {
+        return Err(format!(
+            "{} is installed but not signed in. {}",
+            needs_auth.name,
+            needs_auth
+                .detail
+                .as_deref()
+                .unwrap_or("Sign in via Terminal first.")
+        ));
+    }
+
+    if let Some(unavailable) = providers
+        .iter()
+        .find(|info| info.status == CommandCliStatus::Unavailable)
+    {
+        return Err(format!(
+            "{} cannot run in text-only mode. {}",
+            unavailable.name,
+            unavailable
+                .detail
+                .as_deref()
+                .unwrap_or("Update the CLI or choose another provider.")
+        ));
+    }
+
+    Err(
+        "No registered AI CLI found. Install and sign in to Claude Code, Codex CLI, or Antigravity CLI."
+            .to_string(),
+    )
+}
+
+/// Stable OS-level identity of the window and UI element that had focus when a
+/// Command Mode instruction began, used to revalidate before inserting output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetIdentity {
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub window_id: Option<u64>,
+    #[serde(default)]
+    pub element_hash: Option<u64>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub document_hash: Option<u64>,
+}
+
+impl TargetIdentity {
+    /// Returns true only when we captured a concrete app, process, window, AND
+    /// focused UI element identity that can be verified at paste time.
+    pub fn is_verifiable(&self) -> bool {
+        self.pid.is_some()
+            && self.app_id.is_some()
+            && self.window_id.is_some()
+            && self.element_hash.is_some()
+    }
+
+    /// Returns true ONLY when both targets are verifiable and point to the exact
+    /// same app, process, window, focused UI element, browser domain, and
+    /// active document hash. An unknown or incomplete target NEVER permits
+    /// automatic insertion.
+    pub fn matches(&self, current: &TargetIdentity) -> bool {
+        if !self.is_verifiable() || !current.is_verifiable() {
+            return false;
+        }
+        self.pid == current.pid
+            && self.app_id == current.app_id
+            && self.window_id == current.window_id
+            && self.element_hash == current.element_hash
+            && self.domain == current.domain
+            && self.document_hash == current.document_hash
+    }
+}
+
+/// Outcome of an atomic, target-validated Command Mode paste attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPasteOutcome {
+    Pasted,
+    TargetChanged,
+    Unavailable,
+}
+
+/// Atomic snapshot of the focused app, target identity, and selected text
+/// captured at the moment Command Mode begins.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandContext {
+    #[serde(default)]
+    pub frontmost: Option<FrontmostApp>,
+    #[serde(default)]
+    pub selected_text: Option<String>,
+    #[serde(default)]
+    pub target: TargetIdentity,
+}
+
+/// Output produced by running a Command Mode instruction through a local AI CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandExecutionResult {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub output: String,
+    pub processing_time_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelKind {
@@ -346,6 +536,7 @@ pub trait Backend: Send + Sync + 'static {
         domain: Option<String>,
         fallback_style: String,
         retain_recording: bool,
+        command_mode: bool,
     ) -> CommandResult<TranscriptionResult>;
     /// Deletes a recording that is not kept in history, such as a cancelled
     /// recording or one opted out of retention.
@@ -453,6 +644,32 @@ pub trait Backend: Send + Sync + 'static {
     /// releases arrive as [`AppEvent::GlobalShortcut`].
     fn register_shortcut(&self, shortcut: &str) -> CommandResult<()>;
     fn unregister_shortcut(&self, shortcut: &str) -> CommandResult<()>;
+
+    // ---- command mode ----
+    /// Discovers installed and authenticated AI CLIs (`claude`, `codex`, `agy`).
+    fn list_command_providers(&self) -> CommandResult<Vec<CommandProviderInfo>>;
+    /// Atomically captures the frontmost application, its target identity, and
+    /// any currently selected text via Accessibility / UI Automation (never
+    /// touching the clipboard).
+    fn capture_command_context(&self) -> CommandResult<CommandContext>;
+    /// Revalidates `expected_target` immediately before inserting Command Mode
+    /// output via a literal paste path (never converting newlines/tabs into
+    /// synthetic Enter/Tab keypresses, and never pasting if focus changed or
+    /// the focused target cannot be verified).
+    fn paste_command_output(
+        &self,
+        text: &str,
+        expected_target: &TargetIdentity,
+    ) -> CommandResult<CommandPasteOutcome>;
+    /// Executes a spoken or typed Command Mode instruction via a local AI CLI.
+    fn run_command(
+        &self,
+        provider_id: Option<String>,
+        instruction: String,
+        selected_text: Option<String>,
+        app_name: Option<String>,
+        domain: Option<String>,
+    ) -> CommandResult<CommandExecutionResult>;
 }
 
 pub type SharedBackend = Arc<dyn Backend>;

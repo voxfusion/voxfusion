@@ -5,7 +5,7 @@ use gpui_kit::SharedString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::backend::FrontmostApp;
+use crate::backend::{FrontmostApp, TargetIdentity};
 use crate::paths::APP_IDENTIFIER;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +14,9 @@ pub enum RecordingMode {
     Toggle,
     /// Records for as long as the hotkey is held.
     Hold,
+    /// Command Mode: one press starts speaking an instruction, the next ends
+    /// and runs it through the selected local AI CLI.
+    Command,
 }
 
 impl RecordingMode {
@@ -21,6 +24,7 @@ impl RecordingMode {
         match self {
             RecordingMode::Toggle => "toggle",
             RecordingMode::Hold => "hold",
+            RecordingMode::Command => "command",
         }
     }
 }
@@ -78,11 +82,14 @@ impl PartialEq for HistoryRetention {
     }
 }
 
-/// A recording whose transcription failed and can be tried again.
+/// A recording whose transcription or Command Mode run failed and can be tried again.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Retry {
     pub audio_path: PathBuf,
     pub target: Target,
+    pub target_identity: TargetIdentity,
+    pub is_command: bool,
+    pub selected_text: Option<String>,
     /// Shared with the settings observer so opting out at any point (including
     /// while preparing or displaying the retry prompt) disables saving.
     pub retention: HistoryRetention,
@@ -92,6 +99,10 @@ pub struct Retry {
 pub struct DictationError {
     pub message: SharedString,
     pub retry: Option<Retry>,
+    /// When Command Mode produced output that cannot be safely pasted (for
+    /// example focus switched away or target is a terminal), the overlay pill
+    /// offers a `[COPY]` button carrying this text.
+    pub copy_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +123,8 @@ pub struct Pill {
     pub bars: bool,
     /// The cancel and confirm buttons of a hands-free recording.
     pub buttons: bool,
+    /// Whether the active recording or in-flight work is a Command Mode run.
+    pub command: bool,
     pub error: bool,
     pub spinner: bool,
     /// Less padding at the ends, where round buttons sit.
@@ -125,8 +138,10 @@ pub struct Dictation {
     pub starting: bool,
     /// The recording is being ended, and transcribed unless it was cancelled.
     pub stopping: bool,
-    /// A transcription is running.
+    /// A transcription or Command Mode execution is running.
     pub loading: bool,
+    /// The in-flight `loading` operation is a Command Mode run.
+    pub loading_command: bool,
     pub error: Option<DictationError>,
 }
 
@@ -143,7 +158,19 @@ impl Dictation {
         match self.recording {
             None => Some(Command::Start(RecordingMode::Toggle)),
             Some(RecordingMode::Toggle) => Some(Command::Stop),
-            Some(RecordingMode::Hold) => None,
+            Some(RecordingMode::Hold | RecordingMode::Command) => None,
+        }
+    }
+
+    pub fn command_pressed(&self) -> Option<Command> {
+        if self.busy() || self.loading_command {
+            return None;
+        }
+
+        match self.recording {
+            None => Some(Command::Start(RecordingMode::Command)),
+            Some(RecordingMode::Command) => Some(Command::Stop),
+            Some(RecordingMode::Toggle | RecordingMode::Hold) => None,
         }
     }
 
@@ -171,13 +198,19 @@ impl Dictation {
 
     pub fn pill(&self) -> Pill {
         let recording = self.recording.is_some();
-        let hands_free = self.recording == Some(RecordingMode::Toggle);
+        let hands_free = matches!(
+            self.recording,
+            Some(RecordingMode::Toggle | RecordingMode::Command)
+        );
+        let command = self.recording == Some(RecordingMode::Command)
+            || (self.loading && self.loading_command);
         let error = self.error.is_some() && !recording && !self.loading;
 
         Pill {
             visible: recording || self.loading || self.error.is_some(),
             bars: recording || self.loading,
             buttons: hands_free && !self.loading,
+            command,
             error,
             spinner: self.loading,
             narrow: hands_free || error,
@@ -200,6 +233,7 @@ mod tests {
         DictationError {
             message: "Recording failed".into(),
             retry: None,
+            copy_text: None,
         }
     }
 

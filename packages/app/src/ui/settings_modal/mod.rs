@@ -76,6 +76,7 @@ pub struct SettingsModal {
     model: Option<Entity<ModelSettings>>,
     hands_free_recorder: Entity<HotkeyRecorder>,
     hold_to_speak_recorder: Entity<HotkeyRecorder>,
+    command_recorder: Entity<HotkeyRecorder>,
     version_copied: bool,
     focus_handle: FocusHandle,
     /// The sidebar's buttons, in the order of [`Section::ALL`].
@@ -91,11 +92,13 @@ impl SettingsModal {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hands_free_recorder = cx.new(|cx| HotkeyRecorder::new(HotkeyKind::HandsFree, cx));
         let hold_to_speak_recorder = cx.new(|cx| HotkeyRecorder::new(HotkeyKind::HoldToSpeak, cx));
+        let command_recorder = cx.new(|cx| HotkeyRecorder::new(HotkeyKind::Command, cx));
 
         let subscriptions = vec![
             cx.observe(&SettingsStore::entity(cx), |_, _, cx| cx.notify()),
             cx.observe_in(&hands_free_recorder, window, Self::recorder_changed),
             cx.observe_in(&hold_to_speak_recorder, window, Self::recorder_changed),
+            cx.observe_in(&command_recorder, window, Self::recorder_changed),
         ];
 
         // Keys go to the modal for as long as it is open.
@@ -112,6 +115,7 @@ impl SettingsModal {
             model: (section == Section::Model).then(|| cx.new(ModelSettings::new)),
             hands_free_recorder,
             hold_to_speak_recorder,
+            command_recorder,
             version_copied: false,
             focus_handle,
             section_focus: Section::ALL.map(|_| cx.focus_handle().tab_stop(true)),
@@ -182,6 +186,7 @@ impl SettingsModal {
     fn is_recording_hotkey(&self, cx: &App) -> bool {
         self.hands_free_recorder.read(cx).is_recording()
             || self.hold_to_speak_recorder.read(cx).is_recording()
+            || self.command_recorder.read(cx).is_recording()
     }
 
     fn render_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -269,6 +274,7 @@ impl Render for SettingsModal {
         let recorders = [
             self.hands_free_recorder.clone(),
             self.hold_to_speak_recorder.clone(),
+            self.command_recorder.clone(),
         ];
         let overlay = route_keys(div().id("settings-modal"), &recorders)
             .track_focus(&self.focus_handle)

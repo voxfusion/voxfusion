@@ -246,8 +246,8 @@ impl Overlay {
         line.width.as_f32() + glyphs as f32 * tracking * ERROR_FONT_SIZE
     }
 
-    /// The error's message, its retry button if it has one, and the button
-    /// that dismisses it, with the pill's distance from the left edge.
+    /// The error's message, its retry or copy button if it has one, and the
+    /// button that dismisses it, with the pill's distance from the left edge.
     fn render_error(
         &self,
         window: &mut Window,
@@ -256,10 +256,14 @@ impl Overlay {
         let p = palette(cx);
         let error = self.controller.read(cx).error()?;
         let message = error.message.clone();
-        let retry_label = error
-            .retry
-            .is_some()
-            .then(|| t_upper(cx, "voiceControl.retry"));
+        let has_copy = error.copy_text.is_some();
+        let action_label = if has_copy {
+            Some(t_upper(cx, "voiceControl.copyResult"))
+        } else if error.retry.is_some() {
+            Some(t_upper(cx, "voiceControl.retry"))
+        } else {
+            None
+        };
 
         let ErrorPillLayout {
             left,
@@ -268,15 +272,15 @@ impl Overlay {
         } = error_pill_layout(
             window.viewport_size().width.as_f32(),
             Self::text_width(&message, 0., window),
-            retry_label
+            action_label
                 .as_ref()
                 .map(|label| Self::text_width(label, TRACKING_WIDER, window)),
             window.scale_factor(),
         );
 
-        let retry = retry_label.zip(retry_width).map(|(label, width)| {
+        let action_button = action_label.zip(retry_width).map(|(label, width)| {
             div()
-                .id("retry")
+                .id(if has_copy { "copy-result" } else { "retry" })
                 .transition_colors()
                 .flex_none()
                 .w(px(width))
@@ -284,9 +288,14 @@ impl Overlay {
                 .border_1()
                 .border_color(p.ac)
                 .hover(|button| button.bg(p.ac).text_color(p.ac_on))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.controller
-                        .update(cx, |controller, cx| controller.retry_transcription(cx));
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if has_copy {
+                        this.controller
+                            .update(cx, |controller, cx| controller.copy_error_result(cx));
+                    } else {
+                        this.controller
+                            .update(cx, |controller, cx| controller.retry_transcription(cx));
+                    }
                 }))
                 .child(text(label).tracking_wider().nowrap())
         });
@@ -312,7 +321,7 @@ impl Overlay {
                     .w(px(message_width))
                     .child(text(message).nowrap()),
             )
-            .children(retry)
+            .children(action_button)
             .child(dismiss);
 
         Some((row, left))
@@ -398,6 +407,26 @@ impl Render for Overlay {
             (None, None)
         };
 
+        let command_badge = pill.command.then(|| {
+            div()
+                .flex_none()
+                .self_center()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(error_pill::BUTTON_SIZE))
+                .mr_1p5()
+                .px_1()
+                .bg(p.ac_bg)
+                .border_1()
+                .border_color(p.ac)
+                .rounded(px(4.))
+                .font_mono()
+                .type_px(8.5)
+                .text_color(p.ac)
+                .child(text("CMD").tracking_wider().nowrap())
+        });
+
         root.child(
             div()
                 // As wide as its content and centered in the window.
@@ -416,9 +445,14 @@ impl Render for Overlay {
                 }))
                 .bg(p.base)
                 .border_1()
-                .border_color(if pill.error { p.ac } else { p.border_strong })
+                .border_color(if pill.error || pill.command {
+                    p.ac
+                } else {
+                    p.border_strong
+                })
                 .rounded(px(16.))
                 .children(cancel)
+                .children(command_badge)
                 .children(pill.bars.then(|| self.render_bars(p.ac)))
                 .children(error)
                 .children(confirm)

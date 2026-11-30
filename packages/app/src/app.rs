@@ -100,6 +100,7 @@ pub fn run() {
             log::warn!(target: "runtime", "exit");
             native::evict_engine_worker("app_quit");
             native::shutdown_cleanup_worker();
+            native::shutdown_command_clis();
             native::restore_media_on_exit();
             single_instance::release();
         })

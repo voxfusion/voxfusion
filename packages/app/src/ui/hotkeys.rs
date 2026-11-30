@@ -4,6 +4,8 @@
 //! native key watcher observes, or a combination ending in a regular key
 //! (`Command+Shift+K`), which is registered as a global shortcut.
 
+use global_hotkey::hotkey::HotKey;
+
 use crate::backend::SystemKey;
 
 /// Modifier-only hotkey parts, in the order they are written.
@@ -124,6 +126,77 @@ pub fn hotkey_display_name(hotkey: &str) -> String {
         .replace("Option", "\u{2325}")
         .replace("Alt", "\u{2325}")
         .replace("Shift", "\u{21E7}")
+}
+
+/// Whether two hotkey strings name the same OS shortcut (for example
+/// `Command+Shift+K` and `Shift+Command+K`, or `Command+K` and `Cmd+K`).
+pub fn same_shortcut(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (system_keys_from_hotkey(a), system_keys_from_hotkey(b)) {
+        return a.iter().all(|key| b.contains(key)) && b.iter().all(|key| a.contains(key));
+    }
+    if let (Ok(a), Ok(b)) = (a.parse::<HotKey>(), b.parse::<HotKey>()) {
+        return a.id() == b.id();
+    }
+    false
+}
+
+/// Resolves the effective shortcuts for Hands-Free, Hold-to-Speak, and
+/// Command Mode using the exact same fallback rules as registration: invalid
+/// saved values fall back to their defaults, while empty optional triggers
+/// stay unset. `command` is always resolved regardless of
+/// `command_mode_enabled` so conflict checks and registration agree.
+pub fn resolve_effective_hotkeys(
+    settings: &crate::settings::Settings,
+) -> (String, Option<String>, Option<String>) {
+    use crate::settings::{DEFAULT_COMMAND_HOTKEY, DEFAULT_HOLD_TO_SPEAK_HOTKEY, DEFAULT_HOTKEY};
+
+    let toggle = if is_valid_hotkey(&settings.hotkey) {
+        settings.hotkey.clone()
+    } else {
+        DEFAULT_HOTKEY.to_string()
+    };
+
+    let hold = settings
+        .hold_to_speak_hotkey
+        .as_deref()
+        .filter(|hotkey| !hotkey.trim().is_empty())
+        .map(|hotkey| {
+            if is_valid_hotkey(hotkey) {
+                hotkey.to_string()
+            } else {
+                DEFAULT_HOLD_TO_SPEAK_HOTKEY.to_string()
+            }
+        });
+
+    let command = settings
+        .command_hotkey
+        .as_deref()
+        .filter(|hotkey| !hotkey.trim().is_empty())
+        .map(|hotkey| {
+            if is_valid_hotkey(hotkey) {
+                hotkey.to_string()
+            } else {
+                DEFAULT_COMMAND_HOTKEY.to_string()
+            }
+        });
+
+    (toggle, hold, command)
+}
+
+/// Returns `true` when the effective Command Mode shortcut duplicates the
+/// effective Hands-Free or Hold-to-Speak shortcut and cannot be registered.
+pub fn command_hotkey_conflicts(settings: &crate::settings::Settings) -> bool {
+    let (toggle, hold, command) = resolve_effective_hotkeys(settings);
+    let Some(cmd) = command.as_deref() else {
+        return false;
+    };
+    if same_shortcut(cmd, &toggle) {
+        return true;
+    }
+    hold.as_deref().is_some_and(|hold| same_shortcut(cmd, hold))
 }
 
 /// The reason `hotkey` cannot be the hands-free hotkey, if any.

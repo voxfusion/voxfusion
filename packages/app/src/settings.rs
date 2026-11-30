@@ -13,6 +13,7 @@ pub const DEFAULT_HOTKEY: &str = "LeftControl+LeftOption";
 pub const DEFAULT_HOLD_TO_SPEAK_HOTKEY: &str = "RightControl";
 #[cfg(not(target_os = "windows"))]
 pub const DEFAULT_HOLD_TO_SPEAK_HOTKEY: &str = "RightCommand";
+pub const DEFAULT_COMMAND_HOTKEY: &str = "Control+Shift+Space";
 
 pub const ONBOARDING_STEP_COUNT: u32 = 7;
 pub const CURRENT_ONBOARDING_VERSION: u32 = 5;
@@ -43,6 +44,9 @@ pub struct Settings {
     pub recording_sounds_enabled: bool,
     pub default_style: String,
     pub text_cleanup_enabled: bool,
+    pub command_mode_enabled: bool,
+    pub command_hotkey: Option<String>,
+    pub command_provider: Option<String>,
     pub save_transcription_history: bool,
     pub onboarding_complete: bool,
     pub onboarding_step: u32,
@@ -62,6 +66,9 @@ impl Default for Settings {
             recording_sounds_enabled: false,
             default_style: "default".into(),
             text_cleanup_enabled: false,
+            command_mode_enabled: true,
+            command_hotkey: Some(DEFAULT_COMMAND_HOTKEY.into()),
+            command_provider: None,
             save_transcription_history: true,
             onboarding_complete: false,
             onboarding_step: 1,
@@ -106,6 +113,19 @@ impl Settings {
                 .unwrap_or(defaults.hold_to_speak_hotkey),
         };
 
+        let command_hotkey = match stored.get("commandHotkey") {
+            None => defaults.command_hotkey,
+            Some(Value::Null) => None,
+            Some(Value::String(hotkey)) if hotkey.trim().is_empty() => None,
+            Some(value) => parse::<String>(Some(value))
+                .map(Some)
+                .unwrap_or(defaults.command_hotkey),
+        };
+
+        let command_provider = parse::<String>(get("commandProvider"))
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+
         Settings {
             theme: parse(get("theme")).unwrap_or(defaults.theme),
             hotkey: parse(get("hotkey")).unwrap_or(defaults.hotkey),
@@ -121,6 +141,10 @@ impl Settings {
             default_style,
             text_cleanup_enabled: parse(get("textCleanupEnabled"))
                 .unwrap_or(defaults.text_cleanup_enabled),
+            command_mode_enabled: parse(get("commandModeEnabled"))
+                .unwrap_or(defaults.command_mode_enabled),
+            command_hotkey,
+            command_provider,
             save_transcription_history: parse(get("saveTranscriptionHistory"))
                 .unwrap_or(defaults.save_transcription_history),
             onboarding_complete,
