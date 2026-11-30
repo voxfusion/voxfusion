@@ -2881,20 +2881,19 @@ fn validate_claude_init_event(val: &serde_json::Value) -> Result<(), String> {
         }
     }
 
-    if let Some(plugins) = val.get("plugins") {
-        let Some(arr) = plugins.as_array() else {
-            return Err("Claude Code init event reported invalid plugins list.".to_string());
-        };
-        for plugin in arr {
-            let is_builtin = plugin
-                .as_object()
-                .and_then(|o| o.get("path"))
-                .and_then(|v| v.as_str())
-                == Some("builtin");
-            if !is_builtin {
-                return Err("Claude Code loaded a non-builtin plugin in Command Mode.".to_string());
-            }
-        }
+    // Note: Claude Code's `system/init` event still lists installed user
+    // plugins (e.g. official LSP / design plugins under `~/.claude/plugins`)
+    // even when `--safe-mode`, `--tools ""`, `--strict-mcp-config`,
+    // `--disable-slash-commands`, and `disableAllHooks: true` strip all of
+    // their tools, MCP servers, slash commands, skills, and hooks. We enforce
+    // isolation on the actual active inventories (`tools`, `mcp_servers`,
+    // `slash_commands`, `skills`, `permissionMode`) plus runtime rejection of
+    // any `hook_*`, `control_request`, or `tool_use` event rather than
+    // rejecting every user who has Claude plugins installed.
+    if let Some(plugins) = val.get("plugins")
+        && !plugins.is_array()
+    {
+        return Err("Claude Code init event reported invalid plugins list.".to_string());
     }
 
     if val
