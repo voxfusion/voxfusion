@@ -1477,11 +1477,18 @@ impl VoiceController {
             } else {
                 Self::await_bounded_screen_context(
                     pending_screen_context,
-                    Duration::from_millis(250),
+                    Duration::from_millis(350),
                     cx,
                 )
                 .await
             };
+            log::info!(
+                target: "command",
+                "screen_context_dispatch enabled={} present={} chars={}",
+                screen_context_enabled_before_wait,
+                screen_context.is_some(),
+                screen_context.as_ref().map_or(0, |s| s.chars().count())
+            );
             let instruction = result.text.clone();
             let command_run = cx.update(|cx| {
                 let s = SettingsStore::get(cx);

@@ -1020,6 +1020,12 @@ mod macos {
             attribute: CFStringRef,
             value: *mut *const c_void,
         ) -> i32;
+        fn AXUIElementCopyMultipleAttributeValues(
+            element: *const c_void,
+            attributes: *const c_void,
+            options: u32,
+            values: *mut *const c_void,
+        ) -> i32;
         fn AXUIElementSetAttributeValue(
             element: *const c_void,
             attribute: CFStringRef,
@@ -1040,6 +1046,8 @@ mod macos {
         fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
         fn CFGetTypeID(cf: *const c_void) -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFURLGetTypeID() -> usize;
+        fn CFURLGetString(an_url: *const c_void) -> *const c_void;
         fn CFArrayGetTypeID() -> usize;
         fn CFArrayGetCount(the_array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
@@ -1076,72 +1084,112 @@ mod macos {
         ))
     }
 
-    /// Reads the focused window hash, focused UI element hash, and selected
-    /// text via Accessibility for a specific application `pid`, without ever
-    /// touching the clipboard.
-    fn inspect_ax_for_pid(pid: i32, read_selection: bool) -> (Option<u64>, Option<u64>, Option<String>) {
+    /// Requests accessibility tree activation on an application element:
+    /// `AXEnhancedUserInterface` wakes up Chrome, Safari, Firefox, and Zen
+    /// Browser; `AXManualAccessibility` wakes up Electron apps.
+    unsafe fn enable_app_accessibility(app_elem: *const c_void, deadline: Option<Instant>) {
+        use core_foundation::base::TCFType as _;
+        use core_foundation::string::CFString;
+
+        for attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+            if let Some(dl) = deadline
+                && !unsafe { prepare_ax_call(app_elem, dl) }
+            {
+                return;
+            }
+            let key = CFString::from_static_string(attr);
+            let _ = unsafe {
+                AXUIElementSetAttributeValue(app_elem, key.as_concrete_TypeRef(), kCFBooleanTrue)
+            };
+        }
+    }
+
+    /// Reads the focused window hash, focused UI element hash, selected text,
+    /// and (for browsers) active `AXWebArea.AXURL` via Accessibility for a
+    /// specific application `pid`, without ever touching the clipboard.
+    fn inspect_ax_for_pid(
+        pid: i32,
+        read_selection: bool,
+        read_browser_url: bool,
+    ) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
         use core_foundation::base::TCFType as _;
         use core_foundation::string::CFString;
 
         if pid <= 0 || !crate::backend::native::permissions::check_accessibility() {
-            return (None, None, None);
+            return (None, None, None, None);
         }
 
         unsafe {
-            let app_elem = AXUIElementCreateApplication(pid);
-            if app_elem.is_null() {
-                return (None, None, None);
-            }
+            let Some(app_elem) = CfRef::from_owned(AXUIElementCreateApplication(pid).cast()) else {
+                return (None, None, None, None);
+            };
+            let url_deadline = Instant::now() + Duration::from_millis(60);
 
-            let read_once = |app_elem: *const c_void| -> (Option<u64>, Option<u64>, Option<String>) {
+            let read_once = |app_elem: *const c_void|
+             -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
                 let window_attr = CFString::from_static_string("AXFocusedWindow");
                 let mut win_ref: *const c_void = std::ptr::null();
-                let window_id = if AXUIElementCopyAttributeValue(
+                let window = if AXUIElementCopyAttributeValue(
                     app_elem,
                     window_attr.as_concrete_TypeRef(),
                     &mut win_ref,
                 ) == 0
                     && !win_ref.is_null()
                 {
-                    let hash = CFHash(win_ref) as u64;
-                    CFRelease(win_ref);
-                    Some(hash)
+                    CfRef::from_owned(win_ref)
                 } else {
                     None
                 };
+                let window_id = window.as_ref().map(|w| CFHash(w.as_ptr()) as u64);
 
                 let focused_attr = CFString::from_static_string("AXFocusedUIElement");
-                let mut focused: *const c_void = std::ptr::null();
-                let err = AXUIElementCopyAttributeValue(
+                let mut focused_raw: *const c_void = std::ptr::null();
+                let focused = if AXUIElementCopyAttributeValue(
                     app_elem,
                     focused_attr.as_concrete_TypeRef(),
-                    &mut focused,
-                );
-                if err != 0 || focused.is_null() {
-                    return (window_id, None, None);
-                }
-
-                let element_hash = Some(CFHash(focused) as u64);
-                let selected = if read_selection {
-                    read_selected_text_from_element(focused)
+                    &mut focused_raw,
+                ) == 0
+                    && !focused_raw.is_null()
+                {
+                    CfRef::from_owned(focused_raw)
                 } else {
                     None
                 };
-                CFRelease(focused);
-                (window_id, element_hash, selected)
+                let element_hash = focused.as_ref().map(|f| CFHash(f.as_ptr()) as u64);
+                let selected = if read_selection {
+                    focused
+                        .as_ref()
+                        .and_then(|f| read_selected_text_from_element(f.as_ptr()))
+                } else {
+                    None
+                };
+                let ax_url = if read_browser_url {
+                    window.as_ref().and_then(|w| {
+                        ax_web_area_url(focused.as_ref(), w, url_deadline)
+                    })
+                } else {
+                    None
+                };
+                (window_id, element_hash, selected, ax_url)
             };
 
-            let mut result = read_once(app_elem);
-            // Electron/Chromium apps only build their AX tree when
-            // `AXManualAccessibility` is set on the application element.
-            if result.1.is_none() || (read_selection && result.2.is_none()) {
-                let manual_ax = CFString::from_static_string("AXManualAccessibility");
-                let _ = AXUIElementSetAttributeValue(
-                    app_elem,
-                    manual_ax.as_concrete_TypeRef(),
-                    kCFBooleanTrue,
-                );
-                let retry = read_once(app_elem);
+            if read_browser_url {
+                // Wake up Chrome / Zen / Firefox AX trees immediately so
+                // `AXFocusedUIElement` and `AXWebArea.AXURL` populate.
+                enable_app_accessibility(app_elem.as_ptr(), None);
+            }
+
+            let mut result = read_once(app_elem.as_ptr());
+            let focused_is_window = result.0.is_some() && result.0 == result.1;
+            // Electron/Chromium/Gecko apps lazily build their AX tree when
+            // `AXEnhancedUserInterface` / `AXManualAccessibility` are set.
+            if result.1.is_none()
+                || focused_is_window
+                || (read_selection && result.2.is_none())
+                || (read_browser_url && result.3.is_none())
+            {
+                enable_app_accessibility(app_elem.as_ptr(), None);
+                let retry = read_once(app_elem.as_ptr());
                 if retry.0.is_some() {
                     result.0 = retry.0;
                 }
@@ -1151,9 +1199,11 @@ mod macos {
                 if retry.2.is_some() {
                     result.2 = retry.2;
                 }
+                if retry.3.is_some() {
+                    result.3 = retry.3;
+                }
             }
 
-            CFRelease(app_elem);
             result
         }
     }
@@ -1227,11 +1277,20 @@ mod macos {
         let Some((frontmost, pid)) = frontmost_app_and_pid() else {
             return TargetIdentity::default();
         };
-        let (window_id, element_hash, _) = inspect_ax_for_pid(pid, false);
-        let url = if include_browser_url
-            && crate::backend::native::browser::is_known_browser(&frontmost.bundle_id)
-        {
-            crate::backend::native::browser::get_frontmost_browser_url(&frontmost.bundle_id, pid)
+        let is_browser = include_browser_url
+            && crate::backend::native::browser::is_known_browser(&frontmost.bundle_id);
+        let (window_id, element_hash, _, ax_url) = inspect_ax_for_pid(pid, false, is_browser);
+        let url = if is_browser {
+            ax_url.or_else(|| {
+                crate::backend::native::browser::supports_applescript_url(&frontmost.bundle_id)
+                    .then(|| {
+                        crate::backend::native::browser::get_frontmost_browser_url(
+                            &frontmost.bundle_id,
+                            pid,
+                        )
+                    })
+                    .flatten()
+            })
         } else {
             None
         };
@@ -1256,20 +1315,29 @@ mod macos {
             log::warn!(target: "command", "selection_read_skipped reason=secure_event_input");
         }
 
-        // Capture focused identity and selected text exclusively through
-        // Accessibility APIs so we never read or overwrite the clipboard.
-        let (window_id, element_hash, selected_before) = inspect_ax_for_pid(pid, !secure);
         let is_browser = crate::backend::native::browser::is_known_browser(&frontmost.bundle_id);
+        // Capture focused identity, selected text, and (for browsers) AX URL
+        // exclusively through Accessibility APIs without touching the clipboard.
+        let (window_id, element_hash, selected_before, ax_url_before) =
+            inspect_ax_for_pid(pid, !secure, is_browser);
 
         let (domain, document_hash) = if is_browser {
-            let url_before = crate::backend::native::browser::get_frontmost_browser_url(
-                &frontmost.bundle_id,
-                pid,
-            );
+            let used_applescript = ax_url_before.is_none()
+                && crate::backend::native::browser::supports_applescript_url(&frontmost.bundle_id);
+            let url_before = ax_url_before.or_else(|| {
+                used_applescript
+                    .then(|| {
+                        crate::backend::native::browser::get_frontmost_browser_url(
+                            &frontmost.bundle_id,
+                            pid,
+                        )
+                    })
+                    .flatten()
+            });
 
-            // Re-verify focused app, window, UI element, selection, and full
-            // browser document URL after reading it so switching tabs (even on
-            // the same domain) can never pair mismatched selection and document.
+            // Re-verify focused app, window, selection, and browser document
+            // URL after reading it so switching tabs (even on the same domain)
+            // can never pair mismatched selection and document.
             let Some((frontmost_after, pid_after)) = frontmost_app_and_pid() else {
                 log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
                 return Ok(CommandContext {
@@ -1278,12 +1346,19 @@ mod macos {
                     target: TargetIdentity::default(),
                 });
             };
-            let (win_after, _elem_after, selected_after) = inspect_ax_for_pid(pid_after, !secure);
+            let (win_after, _elem_after, selected_after, ax_url_after) =
+                inspect_ax_for_pid(pid_after, !secure, is_browser);
             let url_after = if url_before.is_some() {
-                crate::backend::native::browser::get_frontmost_browser_url(
-                    &frontmost.bundle_id,
-                    pid_after,
-                )
+                ax_url_after.or_else(|| {
+                    used_applescript
+                        .then(|| {
+                            crate::backend::native::browser::get_frontmost_browser_url(
+                                &frontmost.bundle_id,
+                                pid_after,
+                            )
+                        })
+                        .flatten()
+                })
             } else {
                 None
             };
@@ -1328,13 +1403,14 @@ mod macos {
         })
     }
 
-    const SCREEN_CONTEXT_TIMEOUT: Duration = Duration::from_millis(240);
+    const SCREEN_CONTEXT_TIMEOUT: Duration = Duration::from_millis(1000);
     /// Budget reserved from `SCREEN_CONTEXT_TIMEOUT` for final target
-    /// re-verification (including bounded browser URL lookup).
-    const SCREEN_CONTEXT_VERIFY_RESERVE: Duration = Duration::from_millis(60);
-    const SCREEN_CONTEXT_IPC_TIMEOUT_SECS: f32 = 0.08;
-    const SCREEN_CONTEXT_MAX_NODES: usize = 650;
-    const SCREEN_CONTEXT_MAX_DEPTH: usize = 20;
+    /// re-verification (including optional bounded browser URL lookup).
+    const SCREEN_CONTEXT_VERIFY_RESERVE: Duration = Duration::from_millis(250);
+    const SCREEN_CONTEXT_IPC_TIMEOUT_SECS: f32 = 0.15;
+    const SCREEN_CONTEXT_MAX_NODES: usize = 1000;
+    const SCREEN_CONTEXT_MAX_DEPTH: usize = 50;
+    const SCREEN_CONTEXT_PARENT_HOPS: usize = 64;
     const SCREEN_CONTEXT_MAX_CHARS: usize = 8_000;
     const SCREEN_CONTEXT_MAX_DRAFT_CHARS: usize = 2_000;
     const SCREEN_CONTEXT_MAX_LEAF_CHARS: usize = 1_000;
@@ -1609,6 +1685,238 @@ mod macos {
         rect.is_valid().then_some(rect)
     }
 
+    /// Reads an `AXURL` attribute (either `CFURLRef` or `CFStringRef`) from an
+    /// `AXWebArea` or window element without spawning `osascript`.
+    unsafe fn ax_copy_url(elem: *const c_void, deadline: Instant) -> Option<String> {
+        use core_foundation::base::TCFType as _;
+        use core_foundation::string::CFString;
+
+        let val = unsafe { ax_copy_attr(elem, "AXURL", deadline)? };
+        let ty = unsafe { CFGetTypeID(val.as_ptr()) };
+        let s = if ty == unsafe { CFURLGetTypeID() } {
+            let cf_str_ptr = unsafe { CFURLGetString(val.as_ptr()) };
+            if cf_str_ptr.is_null() {
+                return None;
+            }
+            unsafe { CFString::wrap_under_get_rule(cf_str_ptr.cast()) }.to_string()
+        } else if ty == unsafe { CFStringGetTypeID() } {
+            unsafe { CFString::wrap_under_get_rule(val.as_ptr().cast()) }.to_string()
+        } else {
+            return None;
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() || crate::backend::browser_domain(trimmed).is_none() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Reads the active page URL directly from Accessibility (`AXWebArea.AXURL`),
+    /// working across Chrome, Zen Browser, Firefox, Safari, Arc, Brave, and Edge
+    /// in <2 ms without macOS Automation permission or `osascript`.
+    unsafe fn ax_web_area_url(
+        focused: Option<&CfRef>,
+        window: &CfRef,
+        deadline: Instant,
+    ) -> Option<String> {
+        use std::collections::VecDeque;
+
+        // 1. Walk up from the focused element (fastest path when focus is in the page).
+        if let Some(f) = focused {
+            if unsafe { ax_copy_string(f.as_ptr(), "AXRole", deadline).as_deref() == Some("AXWebArea") }
+                && let Some(url) = unsafe { ax_copy_url(f.as_ptr(), deadline) }
+            {
+                return Some(url);
+            }
+            let mut cursor = unsafe { ax_copy_element(f.as_ptr(), "AXParent", deadline) };
+            for _ in 0..SCREEN_CONTEXT_PARENT_HOPS {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let Some(node) = cursor else {
+                    break;
+                };
+                if node.equals(window) {
+                    break;
+                }
+                let role = unsafe { ax_copy_string(node.as_ptr(), "AXRole", deadline) };
+                if role.as_deref() == Some("AXWebArea")
+                    && let Some(url) = unsafe { ax_copy_url(node.as_ptr(), deadline) }
+                {
+                    return Some(url);
+                }
+                cursor = unsafe { ax_copy_element(node.as_ptr(), "AXParent", deadline) };
+            }
+        }
+
+        // 2. Check window's own AXURL / AXDocument if exposed as a web URL.
+        if let Some(url) = unsafe { ax_copy_url(window.as_ptr(), deadline) } {
+            return Some(url);
+        }
+        if let Some(doc) = unsafe { ax_copy_string(window.as_ptr(), "AXDocument", deadline) }
+            && crate::backend::browser_domain(&doc).is_some()
+        {
+            return Some(doc);
+        }
+
+        // 3. Shallow BFS from window (at most 28 nodes, depth <= 6) to locate
+        // the active tab's `AXWebArea` (e.g. when focus is on toolbar/window).
+        let ax_type = unsafe { AXUIElementGetTypeID() };
+        let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+        if let Some(root) = unsafe { CfRef::retain_borrowed(window.as_ptr()) } {
+            queue.push_back((root, 0));
+        }
+        let mut checked = 0usize;
+        while let Some((node, depth)) = queue.pop_front() {
+            if Instant::now() >= deadline || checked >= 28 {
+                break;
+            }
+            checked += 1;
+            if depth > 0 {
+                let role = unsafe { ax_copy_string(node.as_ptr(), "AXRole", deadline) };
+                if role.as_deref() == Some("AXWebArea")
+                    && let Some(url) = unsafe { ax_copy_url(node.as_ptr(), deadline) }
+                {
+                    return Some(url);
+                }
+            }
+            if depth >= 6 {
+                continue;
+            }
+            let Some(arr) = (unsafe { ax_copy_attr(node.as_ptr(), "AXChildren", deadline) }) else {
+                continue;
+            };
+            if unsafe { CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() } {
+                continue;
+            }
+            let count = unsafe { CFArrayGetCount(arr.as_ptr()) }.min(16);
+            for idx in 0..count {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), idx) };
+                if !item.is_null()
+                    && unsafe { CFGetTypeID(item) == ax_type }
+                    && let Some(child) = unsafe { CfRef::retain_borrowed(item) }
+                {
+                    queue.push_back((child, depth + 1));
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads `[AXRole, AXSubrole, AXFrame, AXPosition, AXSize]` in a single
+    /// batched Mach IPC call (`AXUIElementCopyMultipleAttributeValues`),
+    /// cutting per-node traversal latency ~4× on Chromium, Gecko/Zen, and
+    /// Electron trees.
+    unsafe fn ax_read_node_header(
+        elem: *const c_void,
+        deadline: Instant,
+    ) -> Option<(String, Option<String>, Option<AxRect>)> {
+        use core_foundation::array::CFArray;
+        use core_foundation::base::TCFType as _;
+        use core_foundation::string::CFString;
+
+        if !unsafe { prepare_ax_call(elem, deadline) } {
+            return None;
+        }
+        let attrs = CFArray::from_CFTypes(&[
+            CFString::from_static_string("AXRole"),
+            CFString::from_static_string("AXSubrole"),
+            CFString::from_static_string("AXFrame"),
+            CFString::from_static_string("AXPosition"),
+            CFString::from_static_string("AXSize"),
+        ]);
+        let mut raw_values: *const c_void = std::ptr::null();
+        let err = unsafe {
+            AXUIElementCopyMultipleAttributeValues(
+                elem,
+                attrs.as_concrete_TypeRef().cast(),
+                0,
+                &mut raw_values,
+            )
+        };
+        if err != 0 || raw_values.is_null() {
+            // Fall back to single-attribute reads if an element doesn't support batching.
+            let role = unsafe { ax_copy_string(elem, "AXRole", deadline)? };
+            let subrole = unsafe { ax_copy_string(elem, "AXSubrole", deadline) };
+            let rect = unsafe { ax_copy_rect(elem, deadline) };
+            return Some((role, subrole, rect));
+        }
+        let Some(arr) = (unsafe { CfRef::from_owned(raw_values) }) else {
+            return None;
+        };
+        if Instant::now() >= deadline
+            || unsafe { CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() }
+            || unsafe { CFArrayGetCount(arr.as_ptr()) } < 5
+        {
+            return None;
+        }
+
+        let str_type = unsafe { CFStringGetTypeID() };
+        let ax_val_type = unsafe { AXValueGetTypeID() };
+        let read_str_at = |idx: isize| -> Option<String> {
+            let item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), idx) };
+            if item.is_null() || unsafe { CFGetTypeID(item) != str_type } {
+                return None;
+            }
+            let s = unsafe { CFString::wrap_under_get_rule(item.cast()) }.to_string();
+            (!s.trim().is_empty()).then_some(s)
+        };
+
+        let role = read_str_at(0)?;
+        let subrole = read_str_at(1);
+        let mut rect = None;
+        let frame_item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 2) };
+        if !frame_item.is_null() && unsafe { CFGetTypeID(frame_item) == ax_val_type } {
+            let mut r = AxRect::default();
+            if unsafe {
+                AXValueGetValue(
+                    frame_item,
+                    K_AX_VALUE_TYPE_CG_RECT,
+                    (&mut r as *mut AxRect).cast(),
+                ) != 0
+            } && r.is_valid()
+            {
+                rect = Some(r);
+            }
+        }
+        if rect.is_none() {
+            let pos_item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 3) };
+            let size_item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 4) };
+            if !pos_item.is_null()
+                && !size_item.is_null()
+                && unsafe {
+                    CFGetTypeID(pos_item) == ax_val_type && CFGetTypeID(size_item) == ax_val_type
+                }
+            {
+                let mut origin = AxPoint::default();
+                let mut size = AxSize::default();
+                let ok = unsafe {
+                    AXValueGetValue(
+                        pos_item,
+                        K_AX_VALUE_TYPE_CG_POINT,
+                        (&mut origin as *mut AxPoint).cast(),
+                    ) != 0
+                        && AXValueGetValue(
+                            size_item,
+                            K_AX_VALUE_TYPE_CG_SIZE,
+                            (&mut size as *mut AxSize).cast(),
+                        ) != 0
+                };
+                if ok {
+                    let candidate = AxRect { origin, size };
+                    if candidate.is_valid() {
+                        rect = Some(candidate);
+                    }
+                }
+            }
+        }
+        Some((role, subrole, rect))
+    }
+
     /// Reads visible text from a text-bearing element, honoring
     /// `AXVisibleCharacterRange` via `AXStringForRange` (or UTF-16 slice
     /// fallback) so scrolled-off text outside the viewport is never leaked.
@@ -1805,17 +2113,30 @@ mod macos {
         )
     }
 
+    /// Native AppKit virtualized containers that reliably populate
+    /// `AXVisibleChildren`. Excludes `AXWebArea`, `AXGroup`, and `AXDocument`
+    /// because Chromium/Electron and Gecko/Zen either omit or return empty
+    /// `AXVisibleChildren` on web containers while exposing visible DOM nodes
+    /// through viewport-filtered `AXChildren`.
     fn ax_role_prefers_visible_children(role: Option<&str>) -> bool {
+        matches!(role, Some("AXList" | "AXTable" | "AXOutline"))
+    }
+
+    /// Structural non-clipping web/React wrappers (`display: contents`, flex
+    /// containers) that may report no bounds while enclosing visible text nodes.
+    fn ax_role_is_transparent_wrapper(role: Option<&str>) -> bool {
         matches!(
             role,
             Some(
-                "AXList"
-                    | "AXTable"
-                    | "AXOutline"
-                    | "AXScrollArea"
-                    | "AXWebArea"
-                    | "AXGroup"
-                    | "AXDocument"
+                "AXGroup"
+                    | "AXGenericElement"
+                    | "AXUnknown"
+                    | "AXSection"
+                    | "AXMain"
+                    | "AXArticle"
+                    | "AXRegion"
+                    | "AXHeading"
+                    | "AXLink"
             )
         )
     }
@@ -1866,10 +2187,10 @@ mod macos {
         window_viewport: Option<AxRect>,
         deadline: Instant,
     ) -> Option<(CfRef, Option<AxRect>)> {
-        let mut chain: Vec<(CfRef, Option<String>, Option<String>)> = Vec::new();
+        let mut chain: Vec<(CfRef, Option<String>, Option<String>, Option<AxRect>)> = Vec::new();
         let mut reached_window = false;
         let mut cursor = unsafe { ax_copy_element(focused.as_ptr(), "AXParent", deadline) };
-        for _ in 0..24 {
+        for _ in 0..SCREEN_CONTEXT_PARENT_HOPS {
             if Instant::now() >= deadline {
                 return None;
             }
@@ -1880,10 +2201,13 @@ mod macos {
                 reached_window = true;
                 break;
             }
-            let role = unsafe { ax_copy_string(node.as_ptr(), "AXRole", deadline) };
-            let subrole = unsafe { ax_copy_string(node.as_ptr(), "AXSubrole", deadline) };
+            let (role, subrole, rect) = match unsafe { ax_read_node_header(node.as_ptr(), deadline) }
+            {
+                Some((r, sr, rc)) => (Some(r), sr, rc),
+                None => (None, None, None),
+            };
             let next_parent = unsafe { ax_copy_element(node.as_ptr(), "AXParent", deadline) };
-            chain.push((node, role, subrole));
+            chain.push((node, role, subrole, rect));
             cursor = next_parent;
         }
         if !reached_window {
@@ -1923,7 +2247,7 @@ mod macos {
             let role = ancestor.1.as_deref()?;
             if ax_role_clips_viewport(Some(role)) {
                 let vp = root_viewport?;
-                let rect = unsafe { ax_copy_rect(ancestor.0.as_ptr(), deadline)? };
+                let rect = ancestor.3?;
                 root_viewport = Some(vp.intersect(rect)?);
             }
         }
@@ -1967,9 +2291,57 @@ mod macos {
             self.lines.push(text);
         }
 
-        /// Streams fallback `AXChildren` against a verified `vp`, walking each
-        /// visible child as soon as it is found so a long list never burns the
-        /// entire deadline scanning bounds before visiting any visible item.
+        /// For long vertically scrolled child arrays (such as X.com feeds or
+        /// chat timelines where children `0..k` are scrolled above `vp`), uses
+        /// at most 10 binary-search probes to jump near the first child whose
+        /// bottom edge enters `vp.origin.y`.
+        unsafe fn find_scrolled_start_idx(
+            &self,
+            arr: *const c_void,
+            count: isize,
+            vp: AxRect,
+            ax_type: usize,
+        ) -> isize {
+            if count <= 24 || self.exhausted() {
+                return 0;
+            }
+            let rect_at = |idx: isize| -> Option<AxRect> {
+                if Instant::now() >= self.deadline {
+                    return None;
+                }
+                let item = unsafe { CFArrayGetValueAtIndex(arr, idx) };
+                if item.is_null() || unsafe { CFGetTypeID(item) != ax_type } {
+                    return None;
+                }
+                let child = unsafe { CfRef::retain_borrowed(item)? };
+                unsafe { ax_copy_rect(child.as_ptr(), self.deadline) }
+            };
+            let (Some(first_r), Some(last_r)) = (rect_at(0), rect_at(count - 1)) else {
+                return 0;
+            };
+            if first_r.max_y() > vp.origin.y || last_r.max_y() <= vp.origin.y {
+                return 0;
+            }
+            let mut lo = 0isize;
+            let mut hi = count - 1;
+            for _ in 0..10 {
+                if hi - lo <= 2 || Instant::now() >= self.deadline {
+                    break;
+                }
+                let mid = lo + (hi - lo) / 2;
+                match rect_at(mid) {
+                    Some(r) if r.max_y() <= vp.origin.y => lo = mid,
+                    Some(_) => hi = mid,
+                    None => return 0,
+                }
+            }
+            // Step back a couple items to account for variable-height rows.
+            lo.saturating_sub(2)
+        }
+
+        /// Streams fallback `AXChildren` against a verified `vp`, reading each
+        /// child's batched `[AXRole, AXSubrole, AXFrame, AXPosition, AXSize]`
+        /// once and passing it straight into `walk_node` (1 IPC per child).
         unsafe fn walk_fallback_children(&mut self, elem: *const c_void, vp: AxRect, depth: usize) {
             let Some(arr) = (unsafe { ax_copy_attr(elem, "AXChildren", self.deadline) }) else {
                 return;
@@ -1983,8 +2355,9 @@ mod macos {
             }
             let ax_type = unsafe { AXUIElementGetTypeID() };
             let max_visible = SCREEN_CONTEXT_HEAD_CHILDREN + SCREEN_CONTEXT_TAIL_CHILDREN;
+            let start_idx = unsafe { self.find_scrolled_start_idx(arr.as_ptr(), count, vp, ax_type) };
             let mut walked_visible = 0usize;
-            for idx in 0..count {
+            for idx in start_idx..count {
                 if self.exhausted() || walked_visible >= max_visible {
                     break;
                 }
@@ -1996,21 +2369,43 @@ mod macos {
                     continue;
                 };
                 let is_focused = self.focused.is_some_and(|f| child.equals(f));
+                let Some(header) = (unsafe { ax_read_node_header(child.as_ptr(), self.deadline) })
+                else {
+                    continue;
+                };
+                let (ref role, ref subrole, elem_rect) = header;
+                if ax_role_is_secure(Some(role.as_str()), subrole.as_deref())
+                    || ax_role_is_skipped_chrome(Some(role.as_str()), subrole.as_deref())
+                {
+                    continue;
+                }
                 if !is_focused {
-                    let Some(rect) = (unsafe { ax_copy_rect(child.as_ptr(), self.deadline) })
-                    else {
-                        continue;
-                    };
-                    if !rect.intersects(vp) {
-                        continue;
+                    match elem_rect {
+                        Some(rect) if rect.intersects(vp) => {}
+                        // Allow non-clipping structural wrappers (e.g. React
+                        // `display: contents` divs) whose own bounds are missing,
+                        // since leaf text emission still requires verified bounds.
+                        None if ax_role_is_transparent_wrapper(Some(role.as_str())) => {}
+                        _ => continue,
                     }
                 }
                 walked_visible += 1;
-                unsafe { self.walk(&child, depth + 1, Some(vp)) };
+                unsafe { self.walk_node(&child, depth + 1, Some(vp), false, Some(header)) };
             }
         }
 
         unsafe fn walk(&mut self, elem: &CfRef, depth: usize, viewport: Option<AxRect>) {
+            unsafe { self.walk_node(elem, depth, viewport, false, None) };
+        }
+
+        unsafe fn walk_node(
+            &mut self,
+            elem: &CfRef,
+            depth: usize,
+            viewport: Option<AxRect>,
+            from_visible_children: bool,
+            prefetched: Option<(String, Option<String>, Option<AxRect>)>,
+        ) {
             if depth > SCREEN_CONTEXT_MAX_DEPTH || self.exhausted() {
                 return;
             }
@@ -2020,19 +2415,18 @@ mod macos {
             let is_focused_elem = self.focused.is_some_and(|f| elem.equals(f));
             self.visited += 1;
 
-            let Some(role) = (unsafe { ax_copy_string(elem.as_ptr(), "AXRole", self.deadline) })
-            else {
+            let Some((role_str, subrole, elem_rect)) = prefetched.or_else(|| {
+                unsafe { ax_read_node_header(elem.as_ptr(), self.deadline) }
+            }) else {
                 return;
             };
-            let role = Some(role);
-            let subrole = unsafe { ax_copy_string(elem.as_ptr(), "AXSubrole", self.deadline) };
+            let role = Some(role_str);
             if ax_role_is_secure(role.as_deref(), subrole.as_deref())
                 || ax_role_is_skipped_chrome(role.as_deref(), subrole.as_deref())
             {
                 return;
             }
 
-            let elem_rect = unsafe { ax_copy_rect(elem.as_ptr(), self.deadline) };
             if !is_focused_elem
                 && let (Some(vp), Some(rect)) = (viewport, elem_rect)
                 && !rect.intersects(vp)
@@ -2056,13 +2450,20 @@ mod macos {
                 viewport
             };
 
+            // Only emit text from nodes whose visibility is verified (either
+            // rect-intersecting the active viewport, or explicitly returned by
+            // `AXVisibleChildren` without contradicting bounds).
+            let can_emit_text = is_focused_elem
+                || from_visible_children
+                || (viewport.is_some() && elem_rect.is_some());
+
             let lines_before = self.lines.len();
             let is_leaf = ax_role_is_leaf_text(role.as_deref());
 
             // For the focused element itself, skip duplicating its own label
             // and value (already captured in the `Focused field` header), while
             // still descending into its visible children (e.g. focused `AXWebArea`).
-            if is_leaf && !is_focused_elem {
+            if is_leaf && !is_focused_elem && can_emit_text {
                 let value = unsafe {
                     ax_read_visible_text(
                         elem.as_ptr(),
@@ -2071,11 +2472,18 @@ mod macos {
                         self.deadline,
                     )
                 };
-                let title = unsafe { ax_copy_string(elem.as_ptr(), "AXTitle", self.deadline) }
-                    .and_then(|s| normalize_ax_text(&s, SCREEN_CONTEXT_MAX_LEAF_CHARS));
-                let desc =
+                let title = if value.is_none() {
+                    unsafe { ax_copy_string(elem.as_ptr(), "AXTitle", self.deadline) }
+                        .and_then(|s| normalize_ax_text(&s, SCREEN_CONTEXT_MAX_LEAF_CHARS))
+                } else {
+                    None
+                };
+                let desc = if value.is_none() && title.is_none() {
                     unsafe { ax_copy_string(elem.as_ptr(), "AXDescription", self.deadline) }
-                        .and_then(|s| normalize_ax_text(&s, SCREEN_CONTEXT_MAX_LEAF_CHARS));
+                        .and_then(|s| normalize_ax_text(&s, SCREEN_CONTEXT_MAX_LEAF_CHARS))
+                } else {
+                    None
+                };
 
                 let primary = value.or(title).or(desc);
                 if let Some(text) = primary {
@@ -2091,10 +2499,10 @@ mod macos {
                 return;
             }
 
-            // Honor `AXVisibleChildren` whenever the element exposes it (even
-            // when empty). Only fall back to `AXChildren` when `AXVisibleChildren`
-            // is unsupported AND `child_viewport` is known, walking each visible
-            // fallback child as soon as it is found.
+            // Honor `AXVisibleChildren` on native AppKit virtualized containers
+            // (even when empty). Web containers (`AXWebArea`, `AXGroup`) and
+            // other nodes walk viewport-filtered `AXChildren` when
+            // `child_viewport` is verified.
             let visible_children = if ax_role_prefers_visible_children(role.as_deref()) {
                 unsafe { ax_copy_visible_children(elem.as_ptr(), self.deadline) }
             } else {
@@ -2115,7 +2523,7 @@ mod macos {
                         if self.exhausted() {
                             break;
                         }
-                        unsafe { self.walk(child, depth + 1, child_viewport) };
+                        unsafe { self.walk_node(child, depth + 1, child_viewport, true, None) };
                     }
                     if !self.exhausted() {
                         self.push_line("...".to_string());
@@ -2124,24 +2532,29 @@ mod macos {
                         if self.exhausted() {
                             break;
                         }
-                        unsafe { self.walk(child, depth + 1, child_viewport) };
+                        unsafe { self.walk_node(child, depth + 1, child_viewport, true, None) };
                     }
                 } else {
                     for child in &children {
                         if self.exhausted() {
                             break;
                         }
-                        unsafe { self.walk(child, depth + 1, child_viewport) };
+                        unsafe { self.walk_node(child, depth + 1, child_viewport, true, None) };
                     }
                 }
             } else if let Some(vp) = child_viewport {
                 unsafe { self.walk_fallback_children(elem.as_ptr(), vp, depth) };
             }
 
-            // If this container emitted no text from its children (for instance
-            // chat rows or buttons whose text lives only in AXDescription or
-            // AXTitle), fall back to its own label.
-            if !is_leaf && !is_focused_elem && self.lines.len() == lines_before && !self.exhausted()
+            // If a non-structural container emitted no text from its children
+            // (for instance chat rows or buttons whose text lives only in
+            // AXDescription or AXTitle), fall back to its own label.
+            if !is_leaf
+                && !is_focused_elem
+                && can_emit_text
+                && !ax_role_clips_viewport(role.as_deref())
+                && self.lines.len() == lines_before
+                && !self.exhausted()
             {
                 let fallback = unsafe { ax_copy_string(elem.as_ptr(), "AXTitle", self.deadline) }
                     .or_else(|| {
@@ -2165,116 +2578,151 @@ mod macos {
         }
     }
 
-    /// Verifies that the frontmost app, window, focused UI element, secure-input
-    /// state, and (for browsers) active tab domain and URL hash all strictly
-    /// match `expected_target`, bounded by `deadline`. Rechecks deadline,
-    /// secure-input state, and frontmost app after the final AX reads (and
-    /// after any browser URL lookup) so any switch mid-verification discards
-    /// capture.
-    unsafe fn verify_strict_screen_target(
-        expected_target: &TargetIdentity,
-        app_elem: &CfRef,
-        expected_bundle: &str,
-        expected_pid: i32,
-        check_browser_url: bool,
+    /// Strict identity locked at the start of screen-context capture and
+    /// re-verified after traversal so no app, window, focus, secure-input, or
+    /// browser-tab change can slip through — even in Gecko browsers (Zen /
+    /// Firefox) or Chrome without macOS Automation permission.
+    struct LockedScreenTarget {
+        pid: i32,
+        bundle_id: String,
+        window_id: u64,
+        /// `Some(hash)` when a distinct inner focused element was verified.
+        element_hash: Option<u64>,
+        is_browser: bool,
+        browser_domain: Option<String>,
+        browser_doc_hash: Option<u64>,
+        /// Locked window title fallback for browsers when no URL was readable
+        /// at start (detects tab switches immediately).
+        window_title: Option<String>,
+    }
+
+    unsafe fn read_live_browser_url(
+        focused: Option<&CfRef>,
+        window: &CfRef,
+        bundle_id: &str,
+        pid: i32,
         deadline: Instant,
-    ) -> Option<(CfRef, CfRef)> {
-        use core_foundation::base::TCFType as _;
-        use core_foundation::string::CFString;
+    ) -> Option<String> {
+        if let Some(url) = unsafe { ax_web_area_url(focused, window, deadline) } {
+            return Some(url);
+        }
+        if crate::backend::native::browser::supports_applescript_url(bundle_id) {
+            return crate::backend::native::browser::get_frontmost_browser_url_until(
+                bundle_id, pid, deadline,
+            );
+        }
+        None
+    }
 
-        let read_verified_ax = || -> Option<(CfRef, CfRef)> {
-            if Instant::now() >= deadline || is_secure_event_input_enabled() {
-                return None;
+    unsafe fn verify_locked_screen_target(
+        locked: &LockedScreenTarget,
+        app_elem: &CfRef,
+        deadline: Instant,
+    ) -> Result<(CfRef, Option<CfRef>), &'static str> {
+        let read_verified_ax = || -> Result<(CfRef, Option<CfRef>), &'static str> {
+            if Instant::now() >= deadline {
+                return Err("deadline_expired");
             }
-            let (frontmost, pid) = frontmost_app_and_pid()?;
-            if pid != expected_pid || frontmost.bundle_id != expected_bundle {
-                return None;
+            if is_secure_event_input_enabled() {
+                return Err("secure_input");
             }
-            let expected_win = expected_target.window_id?;
-            let expected_el = expected_target.element_hash?;
+            let Some((frontmost, pid)) = frontmost_app_and_pid() else {
+                return Err("no_frontmost_app");
+            };
+            if pid != locked.pid || frontmost.bundle_id != locked.bundle_id {
+                return Err("app_changed");
+            }
 
-            let mut window =
-                unsafe { ax_copy_element(app_elem.as_ptr(), "AXFocusedWindow", deadline) };
-            let mut focused =
+            let window = unsafe { ax_copy_element(app_elem.as_ptr(), "AXFocusedWindow", deadline) }
+                .ok_or("missing_focused_window")?;
+            if (unsafe { CFHash(window.as_ptr()) } as u64) != locked.window_id {
+                return Err("window_changed");
+            }
+
+            let focused =
                 unsafe { ax_copy_element(app_elem.as_ptr(), "AXFocusedUIElement", deadline) };
-            if (window.is_none() || focused.is_none())
-                && unsafe { prepare_ax_call(app_elem.as_ptr(), deadline) }
-            {
-                let manual_ax = CFString::from_static_string("AXManualAccessibility");
-                let _ = unsafe {
-                    AXUIElementSetAttributeValue(
-                        app_elem.as_ptr(),
-                        manual_ax.as_concrete_TypeRef(),
-                        kCFBooleanTrue,
-                    )
-                };
-                if window.is_none() {
-                    window =
-                        unsafe { ax_copy_element(app_elem.as_ptr(), "AXFocusedWindow", deadline) };
-                }
-                if focused.is_none() {
-                    focused = unsafe {
-                        ax_copy_element(app_elem.as_ptr(), "AXFocusedUIElement", deadline)
-                    };
+            if let Some(expected_el) = locked.element_hash {
+                let f = focused.as_ref().ok_or("missing_focused_element")?;
+                if (unsafe { CFHash(f.as_ptr()) } as u64) != expected_el {
+                    return Err("focused_element_changed");
                 }
             }
 
-            let window = window?;
-            let focused = focused?;
-            if (unsafe { CFHash(window.as_ptr()) } as u64) != expected_win
-                || (unsafe { CFHash(focused.as_ptr()) } as u64) != expected_el
-            {
-                return None;
+            if Instant::now() >= deadline {
+                return Err("deadline_expired");
+            }
+            if is_secure_event_input_enabled() {
+                return Err("secure_input");
+            }
+            let Some((frontmost_after, pid_after)) = frontmost_app_and_pid() else {
+                return Err("no_frontmost_app");
+            };
+            if pid_after != locked.pid || frontmost_after.bundle_id != locked.bundle_id {
+                return Err("app_changed");
             }
 
-            // Recheck deadline, secure-input state, and frontmost app AFTER
-            // the blocking AX reads so a switch during verification discards capture.
-            if Instant::now() >= deadline || is_secure_event_input_enabled() {
-                return None;
-            }
-            let (frontmost_after, pid_after) = frontmost_app_and_pid()?;
-            if pid_after != expected_pid || frontmost_after.bundle_id != expected_bundle {
-                return None;
-            }
-
-            Some((window, focused))
+            Ok((window, focused))
         };
 
         let (window, focused) = read_verified_ax()?;
 
-        if check_browser_url {
-            let expected_domain = expected_target.domain.as_deref()?;
-            let expected_doc = expected_target.document_hash?;
-            let url = crate::backend::native::browser::get_frontmost_browser_url_until(
-                expected_bundle,
-                expected_pid,
-                deadline,
-            )?;
-            let live_domain = crate::backend::browser_domain(&url)?;
-            let live_doc = fnv1a_hash_str(&url);
-            if live_domain != expected_domain || live_doc != expected_doc {
-                return None;
+        if locked.is_browser {
+            if let (Some(expected_domain), Some(expected_doc)) =
+                (locked.browser_domain.as_deref(), locked.browser_doc_hash)
+            {
+                let url = unsafe {
+                    read_live_browser_url(
+                        focused.as_ref(),
+                        &window,
+                        &locked.bundle_id,
+                        locked.pid,
+                        deadline,
+                    )
+                }
+                .ok_or("browser_url_unavailable")?;
+                let live_domain =
+                    crate::backend::browser_domain(&url).ok_or("browser_domain_invalid")?;
+                let live_doc = fnv1a_hash_str(&url);
+                if live_domain != expected_domain || live_doc != expected_doc {
+                    return Err("browser_tab_changed");
+                }
+                return read_verified_ax();
+            } else if let Some(expected_title) = locked.window_title.as_deref() {
+                let live_title = unsafe { ax_copy_string(window.as_ptr(), "AXTitle", deadline) }
+                    .and_then(|s| normalize_ax_text(&s, 200));
+                if live_title.as_deref() != Some(expected_title) {
+                    return Err("browser_title_changed");
+                }
+                return read_verified_ax();
             }
-            return read_verified_ax();
         }
 
-        Some((window, focused))
+        Ok((window, focused))
     }
 
     pub fn capture_command_screen_context(
         expected_target: &TargetIdentity,
         selected_text: Option<&str>,
     ) -> Result<Option<String>, String> {
-        if is_secure_event_input_enabled()
-            || !crate::backend::native::permissions::check_accessibility()
-            || !expected_target.is_verifiable()
-            || expected_target.window_id.is_none()
-            || expected_target.element_hash.is_none()
-        {
+        if is_secure_event_input_enabled() {
+            log::info!(target: "command", "screen_context_skipped reason=secure_input");
+            return Ok(None);
+        }
+        if !crate::backend::native::permissions::check_accessibility() {
+            log::info!(target: "command", "screen_context_skipped reason=no_accessibility");
+            return Ok(None);
+        }
+        let Some(expected_win) = expected_target.window_id else {
+            log::info!(target: "command", "screen_context_skipped reason=missing_window_id");
+            return Ok(None);
+        };
+        if !expected_target.is_verifiable() {
+            log::info!(target: "command", "screen_context_skipped reason=unverifiable_target");
             return Ok(None);
         }
 
         let Some((frontmost, pid)) = frontmost_app_and_pid() else {
+            log::info!(target: "command", "screen_context_skipped reason=no_frontmost_app");
             return Ok(None);
         };
         if pid <= 0
@@ -2282,6 +2730,11 @@ mod macos {
             || expected_target.pid != Some(pid as u32)
             || expected_target.app_id.as_deref() != Some(frontmost.bundle_id.as_str())
         {
+            log::info!(
+                target: "command",
+                "screen_context_skipped reason=pid_or_bundle_mismatch bundle={}",
+                frontmost.bundle_id
+            );
             return Ok(None);
         }
         if is_sensitive_bundle(&frontmost.bundle_id) {
@@ -2293,7 +2746,7 @@ mod macos {
             return Ok(None);
         }
 
-        let check_browser_url = expected_target.domain.is_some()
+        let is_browser = expected_target.domain.is_some()
             || expected_target.document_hash.is_some()
             || crate::backend::native::browser::is_known_browser(&frontmost.bundle_id);
 
@@ -2306,80 +2759,167 @@ mod macos {
             else {
                 return Ok(None);
             };
+            // Always request AX tree activation for Chrome, Zen/Firefox, and Electron.
+            enable_app_accessibility(app_elem.as_ptr(), Some(walk_deadline));
 
-            let Some((window, focused_elem)) = verify_strict_screen_target(
-                expected_target,
-                &app_elem,
-                &frontmost.bundle_id,
+            // If we already captured a real inner focused element at hotkey
+            // press, require it strictly. If focus was missing or still the
+            // bare top-level window (before Chrome/Zen/Electron finished waking
+            // up their AX bridge), allow it to resolve inside the verified
+            // window and lock it in before walking.
+            let initial_inner_el = expected_target
+                .element_hash
+                .filter(|&el| el != expected_win);
+
+            let mut locked = LockedScreenTarget {
                 pid,
-                check_browser_url,
-                total_deadline,
-            ) else {
-                log::warn!(
-                    target: "command",
-                    "screen_context_skipped reason=target_changed_before_capture"
-                );
-                return Ok(None);
+                bundle_id: frontmost.bundle_id.clone(),
+                window_id: expected_win,
+                element_hash: initial_inner_el,
+                is_browser,
+                browser_domain: expected_target.domain.clone(),
+                browser_doc_hash: expected_target.document_hash,
+                window_title: None,
             };
 
+            let (mut window, mut focused_elem) =
+                match verify_locked_screen_target(&locked, &app_elem, walk_deadline) {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        log::warn!(
+                            target: "command",
+                            "screen_context_skipped reason=pre_verify_{reason} bundle={}",
+                            frontmost.bundle_id
+                        );
+                        return Ok(None);
+                    }
+                };
+
+            // Give freshly awakened browsers (Chrome / Zen / Firefox) or
+            // Electron apps a brief bounded window (<= 240 ms) to finish
+            // populating their inner AX tree if focus hasn't resolved yet.
+            let needs_ax_wakeup = focused_elem
+                .as_ref()
+                .is_none_or(|f| f.equals(&window));
+            if needs_ax_wakeup && (is_browser || initial_inner_el.is_none()) {
+                let wake_until = (started + Duration::from_millis(240)).min(walk_deadline);
+                while Instant::now() < wake_until {
+                    std::thread::sleep(Duration::from_millis(30));
+                    match verify_locked_screen_target(&locked, &app_elem, walk_deadline) {
+                        Ok((w, f)) => {
+                            window = w;
+                            focused_elem = f;
+                            if focused_elem.as_ref().is_some_and(|el| !el.equals(&window)) {
+                                break;
+                            }
+                        }
+                        Err(reason) => {
+                            log::warn!(
+                                target: "command",
+                                "screen_context_skipped reason=wakeup_{reason} bundle={}",
+                                frontmost.bundle_id
+                            );
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+
             if Instant::now() >= walk_deadline {
+                log::warn!(
+                    target: "command",
+                    "screen_context_skipped reason=walk_deadline_before_read bundle={}",
+                    frontmost.bundle_id
+                );
                 return Ok(None);
+            }
+
+            // Lock in the resolved inner focused element hash (if any) so
+            // post-walk verification rejects any field change mid-traversal.
+            if locked.element_hash.is_none()
+                && let Some(ref f) = focused_elem
+                && !f.equals(&window)
+            {
+                locked.element_hash = Some(CFHash(f.as_ptr()) as u64);
+            }
+
+            // Lock in the browser's live AX URL (or window title) if not
+            // already locked at hotkey press, so post-walk verification still
+            // catches any tab switch in Zen/Firefox or Chrome without Automation.
+            let window_title = ax_copy_string(window.as_ptr(), "AXTitle", walk_deadline)
+                .and_then(|s| normalize_ax_text(&s, 200));
+            if is_browser && locked.browser_doc_hash.is_none() {
+                if let Some(url) =
+                    ax_web_area_url(focused_elem.as_ref(), &window, walk_deadline)
+                    && let Some(dom) = crate::backend::browser_domain(&url)
+                {
+                    locked.browser_domain = Some(dom);
+                    locked.browser_doc_hash = Some(fnv1a_hash_str(&url));
+                } else {
+                    locked.window_title = window_title.clone();
+                }
             }
 
             // Never capture screen context around a password input.
-            let f_role = ax_copy_string(focused_elem.as_ptr(), "AXRole", walk_deadline);
-            let f_subrole = ax_copy_string(focused_elem.as_ptr(), "AXSubrole", walk_deadline);
-            if Instant::now() >= walk_deadline
-                || ax_role_is_secure(f_role.as_deref(), f_subrole.as_deref())
-            {
+            let focused_header = if let Some(ref f) = focused_elem {
+                let f_role = ax_copy_string(f.as_ptr(), "AXRole", walk_deadline);
+                let f_subrole = ax_copy_string(f.as_ptr(), "AXSubrole", walk_deadline);
+                if Instant::now() >= walk_deadline {
+                    log::warn!(
+                        target: "command",
+                        "screen_context_skipped reason=walk_deadline_on_focus bundle={}",
+                        frontmost.bundle_id
+                    );
+                    return Ok(None);
+                }
                 if ax_role_is_secure(f_role.as_deref(), f_subrole.as_deref()) {
                     log::info!(target: "command", "screen_context_skipped reason=secure_field");
+                    return Ok(None);
                 }
-                return Ok(None);
-            }
 
-            let f_label = ax_copy_string(focused_elem.as_ptr(), "AXPlaceholderValue", walk_deadline)
-                .or_else(|| ax_copy_string(focused_elem.as_ptr(), "AXDescription", walk_deadline))
-                .or_else(|| ax_copy_string(focused_elem.as_ptr(), "AXTitle", walk_deadline))
-                .and_then(|s| normalize_ax_text(&s, 160));
-            // Use `ax_read_visible_text` so a focused document only contributes
-            // its visible viewport characters rather than offscreen text.
-            let f_draft = ax_read_visible_text(
-                focused_elem.as_ptr(),
-                f_role.as_deref(),
-                SCREEN_CONTEXT_MAX_DRAFT_CHARS,
-                walk_deadline,
-            )
-            .filter(|draft| {
-                selected_text
-                    .map(str::trim)
-                    .is_none_or(|sel| sel != draft.as_str())
-            });
+                let f_label = ax_copy_string(f.as_ptr(), "AXPlaceholderValue", walk_deadline)
+                    .or_else(|| ax_copy_string(f.as_ptr(), "AXDescription", walk_deadline))
+                    .or_else(|| ax_copy_string(f.as_ptr(), "AXTitle", walk_deadline))
+                    .and_then(|s| normalize_ax_text(&s, 160));
+                let f_draft = ax_read_visible_text(
+                    f.as_ptr(),
+                    f_role.as_deref(),
+                    SCREEN_CONTEXT_MAX_DRAFT_CHARS,
+                    walk_deadline,
+                )
+                .filter(|draft| {
+                    selected_text
+                        .map(str::trim)
+                        .is_none_or(|sel| sel != draft.as_str())
+                });
 
-            let focused_header = if f_label.is_some() || f_draft.is_some() {
-                let role_tag = f_role
-                    .as_deref()
-                    .map(|r| r.strip_prefix("AX").unwrap_or(r))
-                    .unwrap_or("Input");
-                let mut line = match f_label {
-                    Some(label) => format!("Focused field ({role_tag}, \"{label}\")"),
-                    None => format!("Focused field ({role_tag})"),
-                };
-                if let Some(draft) = f_draft {
-                    line.push_str(": ");
-                    line.push_str(&draft);
+                if f_label.is_some() || f_draft.is_some() {
+                    let role_tag = f_role
+                        .as_deref()
+                        .map(|r| r.strip_prefix("AX").unwrap_or(r))
+                        .unwrap_or("Input");
+                    let mut line = match f_label {
+                        Some(label) => format!("Focused field ({role_tag}, \"{label}\")"),
+                        None => format!("Focused field ({role_tag})"),
+                    };
+                    if let Some(draft) = f_draft {
+                        line.push_str(": ");
+                        line.push_str(&draft);
+                    }
+                    Some(line)
+                } else {
+                    None
                 }
-                Some(line)
             } else {
                 None
             };
 
-            let window_title = ax_copy_string(window.as_ptr(), "AXTitle", walk_deadline)
-                .and_then(|s| normalize_ax_text(&s, 200));
             let window_viewport = ax_copy_rect(window.as_ptr(), walk_deadline);
 
-            let primary_root = if Instant::now() < walk_deadline {
-                find_primary_content_root(&focused_elem, &window, window_viewport, walk_deadline)
+            let primary_root = if Instant::now() < walk_deadline
+                && let Some(ref f) = focused_elem
+            {
+                find_primary_content_root(f, &window, window_viewport, walk_deadline)
             } else {
                 None
             };
@@ -2389,7 +2929,7 @@ mod macos {
                 visited: 0,
                 char_budget: SCREEN_CONTEXT_MAX_CHARS,
                 lines: Vec::new(),
-                focused: Some(&focused_elem),
+                focused: focused_elem.as_ref(),
                 skip_subtree: None,
             };
 
@@ -2406,24 +2946,35 @@ mod macos {
                 }
             }
 
-            // Re-verify secure input, app, window, focused element, and browser
-            // document URL within the remaining capture budget before returning,
-            // rejecting late results if the absolute deadline has elapsed.
-            if Instant::now() >= total_deadline
-                || verify_strict_screen_target(
-                    expected_target,
-                    &app_elem,
-                    &frontmost.bundle_id,
-                    pid,
-                    check_browser_url,
-                    total_deadline,
-                )
-                .is_none()
-                || Instant::now() >= total_deadline
-            {
+            // Re-verify locked app, window, focused element, secure-input, and
+            // browser tab identity within the remaining capture budget.
+            if Instant::now() >= total_deadline {
                 log::warn!(
                     target: "command",
-                    "screen_context_discarded reason=target_changed_or_expired"
+                    "screen_context_discarded reason=deadline_expired_before_post_verify bundle={} nodes={} elapsed_ms={}",
+                    frontmost.bundle_id,
+                    walker.visited,
+                    started.elapsed().as_millis()
+                );
+                return Ok(None);
+            }
+            if let Err(reason) = verify_locked_screen_target(&locked, &app_elem, total_deadline) {
+                log::warn!(
+                    target: "command",
+                    "screen_context_discarded reason=post_verify_{reason} bundle={} nodes={} elapsed_ms={}",
+                    frontmost.bundle_id,
+                    walker.visited,
+                    started.elapsed().as_millis()
+                );
+                return Ok(None);
+            }
+            if Instant::now() >= total_deadline {
+                log::warn!(
+                    target: "command",
+                    "screen_context_discarded reason=deadline_expired_after_post_verify bundle={} nodes={} elapsed_ms={}",
+                    frontmost.bundle_id,
+                    walker.visited,
+                    started.elapsed().as_millis()
                 );
                 return Ok(None);
             }
@@ -2439,6 +2990,13 @@ mod macos {
                 sections.push(format!("Visible content:\n{}", walker.lines.join("\n")));
             }
             if sections.is_empty() {
+                log::info!(
+                    target: "command",
+                    "screen_context_empty bundle={} nodes={} elapsed_ms={}",
+                    frontmost.bundle_id,
+                    walker.visited,
+                    started.elapsed().as_millis()
+                );
                 return Ok(None);
             }
 

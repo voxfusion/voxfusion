@@ -19,8 +19,20 @@ const CHROMIUM_BUNDLES: &[&str] = &[
     "com.operasoftware.OperaGX",
     "company.thebrowser.Browser",
     "company.thebrowser.dia",
-    "app.zen-browser.zen",
     "com.duckduckgo.macos.browser",
+];
+
+/// Gecko/Firefox-based macOS browsers (do not support Chromium AppleScript;
+/// URL detection uses Accessibility `AXWebArea.AXURL`).
+#[cfg(any(target_os = "macos", test))]
+const GECKO_BUNDLES: &[&str] = &[
+    "app.zen-browser.zen",
+    "app.zen-browser.zen.twilight",
+    "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
+    "net.waterfox.waterfox",
+    "org.mozilla.librewolf",
 ];
 
 #[cfg(any(target_os = "windows", test))]
@@ -47,6 +59,7 @@ pub fn is_known_browser(bundle_id: &str) -> bool {
         return SAFARI_BUNDLES
             .iter()
             .chain(CHROMIUM_BUNDLES.iter())
+            .chain(GECKO_BUNDLES.iter())
             .any(|b| b.eq_ignore_ascii_case(bundle_id));
     }
 
@@ -63,6 +76,7 @@ pub fn is_known_browser(bundle_id: &str) -> bool {
             return SAFARI_BUNDLES
                 .iter()
                 .chain(CHROMIUM_BUNDLES.iter())
+                .chain(GECKO_BUNDLES.iter())
                 .any(|b| b.eq_ignore_ascii_case(bundle_id));
         }
         #[cfg(not(test))]
@@ -74,9 +88,15 @@ pub fn is_known_browser(bundle_id: &str) -> bool {
         SAFARI_BUNDLES
             .iter()
             .chain(CHROMIUM_BUNDLES.iter())
+            .chain(GECKO_BUNDLES.iter())
             .chain(WINDOWS_BROWSERS.iter())
             .any(|b| b.eq_ignore_ascii_case(bundle_id))
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn supports_applescript_url(bundle_id: &str) -> bool {
+    applescript_for_bundle(bundle_id).is_some()
 }
 
 #[cfg(any(target_os = "macos", test))]
