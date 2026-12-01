@@ -104,6 +104,9 @@ pub struct DictationError {
     /// example focus switched away or target is a terminal), the overlay pill
     /// offers a `[COPY]` button carrying this text.
     pub copy_text: Option<String>,
+    /// Preserves Command Mode's reticle pill geometry for Command Mode errors
+    /// and copy-fallback notices.
+    pub is_command: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +193,7 @@ impl Dictation {
     }
 
     pub fn escape_pressed(&self) -> Command {
-        if self.recording.is_some() {
+        if self.recording.is_some() || (self.loading && self.loading_command) {
             Command::Cancel
         } else {
             Command::DismissError
@@ -203,9 +206,14 @@ impl Dictation {
             self.recording,
             Some(RecordingMode::Toggle | RecordingMode::Command)
         );
-        let command = self.recording == Some(RecordingMode::Command)
-            || (self.loading && self.loading_command);
         let error = self.error.is_some() && !recording && !self.loading;
+        let command = self.recording == Some(RecordingMode::Command)
+            || (self.loading && self.loading_command)
+            || (error
+                && self
+                    .error
+                    .as_ref()
+                    .is_some_and(|err| err.is_command || err.copy_text.is_some()));
 
         Pill {
             visible: recording || self.loading || self.error.is_some(),
@@ -214,7 +222,7 @@ impl Dictation {
             command,
             error,
             spinner: self.loading,
-            narrow: hands_free || error,
+            narrow: hands_free || error || (command && self.loading),
         }
     }
 }
@@ -235,6 +243,7 @@ mod tests {
             message: "Recording failed".into(),
             retry: None,
             copy_text: None,
+            is_command: false,
         }
     }
 

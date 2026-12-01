@@ -72,7 +72,7 @@ impl Default for Settings {
             command_hotkey: Some(DEFAULT_COMMAND_HOTKEY.into()),
             command_provider: None,
             command_provider_configs: BTreeMap::new(),
-            command_screen_context: true,
+            command_screen_context: false,
             save_transcription_history: true,
             onboarding_complete: false,
             onboarding_step: 1,

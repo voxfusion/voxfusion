@@ -438,6 +438,14 @@ impl Backend for NativeBackend {
         Ok(command_cli::list_providers())
     }
 
+    fn warm_command_provider(&self, provider_id: Option<String>) {
+        command_cli::warm_provider(provider_id.as_deref());
+    }
+
+    fn cancel_command(&self) {
+        command_cli::cancel_active_commands();
+    }
+
     fn capture_command_context(&self) -> CommandResult<CommandContext> {
         text::capture_command_context()
     }
@@ -454,8 +462,9 @@ impl Backend for NativeBackend {
         &self,
         text: &str,
         expected_target: &TargetIdentity,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> CommandResult<CommandPasteOutcome> {
-        text::paste_command_output(text, expected_target)
+        text::paste_command_output(text, expected_target, &cancel)
     }
 
     fn run_command(
@@ -467,6 +476,7 @@ impl Backend for NativeBackend {
         screen_context: Option<String>,
         app_name: Option<String>,
         domain: Option<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> CommandResult<CommandExecutionResult> {
         command_cli::run_command(
             provider_id.as_deref(),
@@ -477,6 +487,7 @@ impl Backend for NativeBackend {
             app_name.as_deref(),
             domain.as_deref(),
             Some(&self.events),
+            cancel,
         )
     }
 }

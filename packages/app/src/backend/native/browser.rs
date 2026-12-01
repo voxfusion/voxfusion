@@ -35,7 +35,7 @@ const GECKO_BUNDLES: &[&str] = &[
     "org.mozilla.librewolf",
 ];
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", all(test, not(target_os = "macos"))))]
 const WINDOWS_BROWSERS: &[&str] = &[
     "msedge.exe",
     "chrome.exe",

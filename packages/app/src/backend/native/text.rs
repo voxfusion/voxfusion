@@ -103,19 +103,23 @@ pub fn capture_command_screen_context(
 pub fn paste_command_output(
     text: &str,
     expected_target: &TargetIdentity,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<CommandPasteOutcome, String> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(CommandPasteOutcome::Cancelled);
+    }
     if text.is_empty() {
         return Ok(CommandPasteOutcome::Pasted);
     }
 
     #[cfg(target_os = "macos")]
     {
-        macos::paste_command_output(text, expected_target)
+        macos::paste_command_output(text, expected_target, cancel)
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = expected_target;
+        let _ = (expected_target, cancel);
         Ok(CommandPasteOutcome::Unavailable)
     }
 }
@@ -184,8 +188,9 @@ pub fn capture_command_screen_context(
 pub fn paste_command_output(
     text: &str,
     expected_target: &TargetIdentity,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<CommandPasteOutcome, String> {
-    win_command::paste_command_output(text, expected_target)
+    win_command::paste_command_output(text, expected_target, cancel)
 }
 
 #[cfg(target_os = "windows")]
@@ -203,20 +208,54 @@ mod win_command {
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-        UIA_TextPatternId,
+        IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+        UIA_ComboBoxControlTypeId, UIA_DataGridControlTypeId, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+        UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_ListControlTypeId,
+        UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+        UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+        UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+        UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+        UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId,
-        IsChild, IsWindowUnicode, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowLongW, GetWindowThreadProcessId, IsChild, IsWindowUnicode, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW,
     };
     use windows::core::Interface;
 
     use super::{fnv1a_hash_str, foreground_is_elevated_above_self};
     use crate::backend::{CommandContext, CommandPasteOutcome, TargetIdentity};
 
+    const EM_GETSEL: u32 = 0x00B0;
     const EM_REPLACESEL: u32 = 0x00C2;
+    const ES_PASSWORD: u32 = 0x0020;
     const ES_READONLY: u32 = 0x0800;
+
+    /// Password managers and secret vaults whose selected text is never sent
+    /// to Command Mode CLIs on Windows.
+    const SENSITIVE_WINDOWS_APPS: &[&str] = &[
+        "1password.exe",
+        "bitwarden.exe",
+        "keepassxc.exe",
+        "keepass.exe",
+        "lastpass.exe",
+        "dashlane.exe",
+        "enpass.exe",
+        "nordpass.exe",
+        "protonpass.exe",
+        "keeperpasswordmanager.exe",
+    ];
+
+    fn is_sensitive_windows_app(app_id: &str) -> bool {
+        let lower = app_id.to_ascii_lowercase();
+        SENSITIVE_WINDOWS_APPS
+            .iter()
+            .any(|name| lower == *name || lower.ends_with(&format!("\\{name}")))
+    }
 
     /// Classic Unicode Win32 edit control window classes that own a dedicated
     /// child `HWND` and support lossless, literal, element-bound `EM_REPLACESEL`.
@@ -282,16 +321,122 @@ mod win_command {
         result
     }
 
+    #[derive(Default)]
+    struct UiaFocusSnapshot {
+        element_hash: Option<u64>,
+        native_hwnd: Option<HWND>,
+        selection_range: Option<(u64, u64)>,
+        selected_text: Option<String>,
+        selection_unverifiable: bool,
+        accepts_paste: Option<bool>,
+    }
+
+    fn read_edit_selection_range(hwnd: HWND) -> Option<(u64, u64)> {
+        if !is_direct_edit_control(hwnd) {
+            return None;
+        }
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        let mut _result = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                EM_GETSEL,
+                WPARAM(&mut start as *mut u32 as usize),
+                LPARAM(&mut end as *mut u32 as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut _result),
+            )
+        };
+        if sent.0 == 0 {
+            return None;
+        }
+        let loc = u64::from(start.min(end));
+        let len = u64::from(end.abs_diff(start));
+        Some((loc, len))
+    }
+
+    fn uia_element_accepts_paste(
+        focused: &IUIAutomationElement,
+        app_id: Option<&str>,
+    ) -> bool {
+        if unsafe { focused.CurrentIsPassword() }.map_or(true, |b| b.as_bool()) {
+            return false;
+        }
+        if unsafe { focused.CurrentIsEnabled() }.is_ok_and(|b| !b.as_bool()) {
+            return false;
+        }
+        if let Ok(val_unk) = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }
+            && let Ok(val_pat) = val_unk.cast::<IUIAutomationValuePattern>()
+            && let Ok(read_only) = unsafe { val_pat.CurrentIsReadOnly() }
+        {
+            return !read_only.as_bool();
+        }
+        if let Ok(ctrl_type) = unsafe { focused.CurrentControlType() } {
+            if ctrl_type == UIA_EditControlTypeId {
+                return true;
+            }
+            if ctrl_type == UIA_ComboBoxControlTypeId {
+                // Selection-only combo boxes without a writable ValuePattern
+                // or focused Edit child cannot accept arbitrary text paste.
+                return false;
+            }
+            if ctrl_type == UIA_TextControlTypeId
+                || ctrl_type == UIA_HyperlinkControlTypeId
+                || ctrl_type == UIA_ImageControlTypeId
+                || ctrl_type == UIA_ButtonControlTypeId
+                || ctrl_type == UIA_ListControlTypeId
+                || ctrl_type == UIA_ListItemControlTypeId
+                || ctrl_type == UIA_TableControlTypeId
+                || ctrl_type == UIA_DataGridControlTypeId
+                || ctrl_type == UIA_TreeControlTypeId
+                || ctrl_type == UIA_TreeItemControlTypeId
+                || ctrl_type == UIA_CheckBoxControlTypeId
+                || ctrl_type == UIA_RadioButtonControlTypeId
+                || ctrl_type == UIA_SliderControlTypeId
+                || ctrl_type == UIA_ScrollBarControlTypeId
+                || ctrl_type == UIA_TabControlTypeId
+                || ctrl_type == UIA_TabItemControlTypeId
+                || ctrl_type == UIA_MenuBarControlTypeId
+                || ctrl_type == UIA_MenuControlTypeId
+                || ctrl_type == UIA_MenuItemControlTypeId
+                || ctrl_type == UIA_ToolBarControlTypeId
+                || ctrl_type == UIA_HeaderControlTypeId
+                || ctrl_type == UIA_HeaderItemControlTypeId
+                || ctrl_type == UIA_StatusBarControlTypeId
+            {
+                return false;
+            }
+            if ctrl_type == UIA_DocumentControlTypeId {
+                // Read-only browser/PDF documents do not expose a writable
+                // ValuePattern; allow known terminals and reject read-only
+                // browser documents.
+                if app_id.is_some_and(crate::backend::native::browser::is_known_browser) {
+                    return false;
+                }
+            }
+        }
+        app_id.is_some_and(super::is_known_terminal)
+    }
+
     /// Inspects the focused UI Automation element belonging to `expected_pid`,
     /// returning its unique runtime-ID hash, its native control `HWND` (if it
-    /// owns one), and (when requested) any selected text via `UIA_TextPatternId`
-    /// — never touching the clipboard.
+    /// owns one), its selection range/text (skipping password fields), and
+    /// optionally whether it accepts text insertion — never touching the
+    /// clipboard.
     fn inspect_uia_focused(
         expected_pid: u32,
         read_selection: bool,
-    ) -> (Option<u64>, Option<HWND>, Option<String>) {
+        check_paste_capable: bool,
+        app_id: Option<&str>,
+    ) -> UiaFocusSnapshot {
+        let unverifiable = || UiaFocusSnapshot {
+            selection_unverifiable: true,
+            ..UiaFocusSnapshot::default()
+        };
         if expected_pid == 0 {
-            return (None, None, None);
+            return unverifiable();
         }
 
         struct ComGuard(bool);
@@ -309,70 +454,225 @@ mod win_command {
         let Ok(automation): Result<IUIAutomation, _> =
             (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
         else {
-            return (None, None, None);
+            return unverifiable();
         };
         let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
-            return (None, None, None);
+            return unverifiable();
         };
         let Ok(elem_pid) = (unsafe { focused.CurrentProcessId() }) else {
-            return (None, None, None);
+            return unverifiable();
         };
         if elem_pid as u32 != expected_pid {
-            return (None, None, None);
+            return unverifiable();
         }
 
         let element_hash = hash_uia_runtime_id(&focused);
         let native_hwnd = unsafe { focused.CurrentNativeWindowHandle() }
             .ok()
             .filter(|hwnd| !hwnd.0.is_null());
+        let is_password = unsafe { focused.CurrentIsPassword() }.map_or(true, |b| b.as_bool());
+        let accepts_paste = check_paste_capable.then(|| uia_element_accepts_paste(&focused, app_id));
 
-        if !read_selection {
-            return (element_hash, native_hwnd, None);
+        if !read_selection || is_password {
+            return UiaFocusSnapshot {
+                element_hash,
+                native_hwnd,
+                selection_range: None,
+                selected_text: None,
+                selection_unverifiable: true,
+                accepts_paste,
+            };
         }
 
-        let selected = (|| {
-            let pattern_unk = unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }.ok()?;
-            let text_pattern: IUIAutomationTextPattern = pattern_unk.cast().ok()?;
-            let ranges = unsafe { text_pattern.GetSelection() }.ok()?;
-            let count = unsafe { ranges.Length() }.ok()?;
-            if count <= 0 {
+        /// Computes an exact document-relative endpoint offset (`Start` or `End`)
+        /// for a UIA text range by walking that endpoint to the document start
+        /// and verifying via `CompareEndpoints` that it actually reached index 0.
+        fn uia_range_doc_endpoint_offset(
+            range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange,
+            doc_range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange,
+            endpoint: windows::Win32::UI::Accessibility::TextPatternRangeEndpoint,
+        ) -> Option<u64> {
+            use windows::Win32::UI::Accessibility::{
+                TextPatternRangeEndpoint_Start, TextUnit_Character,
+            };
+
+            const MAX_OFFSET_STEPS: i32 = 1_000_000;
+            let cloned = unsafe { range.Clone() }.ok()?;
+            let moved = unsafe {
+                cloned.MoveEndpointByUnit(endpoint, TextUnit_Character, -MAX_OFFSET_STEPS)
+            }
+            .ok()?;
+            if moved > 0 || moved.unsigned_abs() >= MAX_OFFSET_STEPS as u32 {
                 return None;
             }
+            let cmp = unsafe {
+                cloned.CompareEndpoints(endpoint, doc_range, TextPatternRangeEndpoint_Start)
+            }
+            .ok()?;
+            (cmp == 0).then_some(u64::from(moved.unsigned_abs()))
+        }
+
+        let mut selection_range = native_hwnd.and_then(read_edit_selection_range);
+        let native_has_nonempty_selection = selection_range.is_some_and(|(_, len)| len > 0);
+        let native_is_collapsed_caret = selection_range.is_some_and(|(_, len)| len == 0);
+        let mut selection_unverifiable = false;
+        let selected_text = (|| {
+            use windows::Win32::UI::Accessibility::{
+                TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+            };
+
+            let Ok(pattern_unk) = (unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }) else {
+                if !native_is_collapsed_caret {
+                    selection_unverifiable = true;
+                }
+                return None;
+            };
+            let Ok(text_pattern): Result<IUIAutomationTextPattern, _> = pattern_unk.cast() else {
+                if !native_is_collapsed_caret {
+                    selection_unverifiable = true;
+                }
+                return None;
+            };
+            let Ok(ranges) = (unsafe { text_pattern.GetSelection() }) else {
+                if !native_is_collapsed_caret {
+                    selection_unverifiable = true;
+                }
+                return None;
+            };
+            let Ok(count) = (unsafe { ranges.Length() }) else {
+                if !native_is_collapsed_caret {
+                    selection_unverifiable = true;
+                }
+                return None;
+            };
+            if count <= 0 {
+                if !native_is_collapsed_caret {
+                    selection_unverifiable = true;
+                }
+                return None;
+            }
+            let doc_range = selection_range
+                .is_none()
+                .then(|| unsafe { text_pattern.DocumentRange() }.ok())
+                .flatten();
             let mut out = String::new();
+            let mut endpoints_hash: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut verified_ranges: u64 = 0;
             for idx in 0..count {
-                if let Ok(range) = unsafe { ranges.GetElement(idx) }
-                    && let Ok(text) = unsafe { range.GetText(-1) }
-                {
-                    let part = text.to_string();
-                    if !part.is_empty() {
-                        if !out.is_empty() {
-                            out.push('\n');
+                let Ok(range) = (unsafe { ranges.GetElement(idx) }) else {
+                    selection_unverifiable = true;
+                    break;
+                };
+                let is_collapsed = unsafe {
+                    range.CompareEndpoints(
+                        TextPatternRangeEndpoint_Start,
+                        &range,
+                        TextPatternRangeEndpoint_End,
+                    )
+                }
+                .map(|c| c == 0);
+                let Ok(bstr) = (unsafe { range.GetText(-1) }) else {
+                    // Never treat a failed UIA text read as an empty selection;
+                    // mark the selection unverifiable so paste falls back to `[COPY]`.
+                    selection_unverifiable = true;
+                    break;
+                };
+                let part = bstr.to_string();
+                if part.is_empty() && is_collapsed != Ok(true) {
+                    // Non-collapsed (or indeterminate) range whose text came
+                    // back empty cannot be trusted as an empty selection.
+                    selection_unverifiable = true;
+                    break;
+                }
+                // Always capture exact document-relative offsets, including for
+                // collapsed carets, so moving the caret inside the same input
+                // fails verification and offers `[COPY]`.
+                if selection_range.is_none() {
+                    let offsets = doc_range.as_ref().and_then(|doc| {
+                        let start_offset = uia_range_doc_endpoint_offset(
+                            &range,
+                            doc,
+                            TextPatternRangeEndpoint_Start,
+                        )?;
+                        let end_offset = if is_collapsed == Ok(true) {
+                            start_offset
+                        } else {
+                            uia_range_doc_endpoint_offset(
+                                &range,
+                                doc,
+                                TextPatternRangeEndpoint_End,
+                            )?
+                        };
+                        Some((start_offset, end_offset))
+                    });
+                    if let Some((start_offset, end_offset)) = offsets {
+                        verified_ranges += 1;
+                        for val in [idx as u64, start_offset, end_offset] {
+                            for b in val.to_le_bytes() {
+                                endpoints_hash ^= u64::from(b);
+                                endpoints_hash = endpoints_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                            }
                         }
-                        out.push_str(&part);
+                    } else {
+                        selection_unverifiable = true;
                     }
+                }
+                if !part.is_empty() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&part);
+                }
+            }
+            if (native_has_nonempty_selection && out.is_empty())
+                || (native_is_collapsed_caret && !out.is_empty())
+            {
+                selection_unverifiable = true;
+            }
+            if selection_unverifiable {
+                selection_range = None;
+                return None;
+            } else if selection_range.is_none() {
+                if verified_ranges > 0 {
+                    selection_range = Some((endpoints_hash, verified_ranges));
+                } else {
+                    selection_unverifiable = true;
+                    return None;
                 }
             }
             (!out.is_empty()).then_some(out)
         })();
+        if selection_unverifiable {
+            selection_range = None;
+        }
 
-        (element_hash, native_hwnd, selected)
+        UiaFocusSnapshot {
+            element_hash,
+            native_hwnd,
+            selection_range,
+            selected_text,
+            selection_unverifiable,
+            accepts_paste,
+        }
     }
 
     fn current_target_for_hwnd(
         fg: HWND,
         include_browser_url: bool,
-    ) -> (TargetIdentity, Option<HWND>) {
+    ) -> (TargetIdentity, Option<HWND>, Option<bool>) {
         if fg.0.is_null() {
-            return (TargetIdentity::default(), None);
+            return (TargetIdentity::default(), None, None);
         }
         let mut pid = 0u32;
         unsafe {
             GetWindowThreadProcessId(fg, Some(&mut pid));
         }
         if pid == 0 {
-            return (TargetIdentity::default(), None);
+            return (TargetIdentity::default(), None, None);
         }
-        let frontmost = crate::backend::native::apps::get_frontmost_app_fast();
+        // Resolve the executable directly from the captured `(fg, pid)` pair so
+        // a concurrent focus switch cannot misattribute the foreground window.
+        let frontmost = crate::backend::native::apps::get_app_for_window_fast(fg.0 as isize, pid);
         let app_id = frontmost
             .as_ref()
             .filter(|a| !a.bundle_id.is_empty())
@@ -387,24 +687,52 @@ mod win_command {
         };
         let domain = url.as_deref().and_then(crate::backend::browser_domain);
         let document_hash = url.as_deref().map(fnv1a_hash_str);
-        let (element_hash, native_hwnd, _) = inspect_uia_focused(pid, false);
+        // Fail closed: omit selected text if the app identity could not be
+        // verified or matches a known password manager.
+        let allow_selection = app_id
+            .as_deref()
+            .is_some_and(|id| !is_sensitive_windows_app(id));
+        if unsafe { GetForegroundWindow() } != fg {
+            return (TargetIdentity::default(), None, None);
+        }
+        let snap = inspect_uia_focused(pid, allow_selection, true, app_id.as_deref());
+        let selection_hash = snap.selected_text.as_deref().map(fnv1a_hash_str);
         (
             TargetIdentity {
                 app_id,
                 pid: Some(pid),
                 window_id: Some(fg.0 as usize as u64),
-                element_hash,
+                element_hash: snap.element_hash,
                 domain,
                 document_hash,
+                selection_range: snap.selection_range,
+                selection_marker_bytes: None,
+                selection_hash,
+                selection_unverifiable: snap.selection_unverifiable,
             },
-            native_hwnd,
+            snap.native_hwnd,
+            snap.accepts_paste,
         )
     }
 
     pub fn capture_command_context() -> Result<CommandContext, String> {
         let fg = unsafe { GetForegroundWindow() };
-        let mut frontmost = crate::backend::native::apps::get_frontmost_app_fast();
-        if fg.0.is_null() || foreground_is_elevated_above_self(fg) {
+        if fg.0.is_null() {
+            return Ok(CommandContext::default());
+        }
+
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+        }
+        // Resolve app identity directly from the captured `(fg, pid)` pair
+        // instead of re-querying `GetForegroundWindow()`.
+        let mut frontmost = if pid != 0 {
+            crate::backend::native::apps::get_app_for_window_fast(fg.0 as isize, pid)
+        } else {
+            None
+        };
+        if pid == 0 || foreground_is_elevated_above_self(fg) {
             return Ok(CommandContext {
                 frontmost,
                 selected_text: None,
@@ -412,18 +740,38 @@ mod win_command {
             });
         }
 
-        let mut pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(fg, Some(&mut pid));
-        }
         let app_id = frontmost
             .as_ref()
             .filter(|a| !a.bundle_id.is_empty())
             .map(|a| a.bundle_id.clone());
+        let sensitive_app = app_id.as_deref().is_some_and(is_sensitive_windows_app);
+        if sensitive_app {
+            log::warn!(target: "command", "selection_read_skipped reason=sensitive_app");
+        } else if app_id.is_none() {
+            log::warn!(target: "command", "selection_read_skipped reason=unverified_app_id");
+        }
+        // Fail closed: require a verified, non-sensitive app identity before
+        // reading any selected text via UI Automation.
+        let allow_selection = app_id.is_some() && !sensitive_app;
+
+        // Re-check foreground HWND right before UIA inspection so a switch into
+        // another app cannot read its selection under the previous app ID.
+        if unsafe { GetForegroundWindow() } != fg {
+            log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
+            return Ok(CommandContext {
+                frontmost,
+                selected_text: None,
+                target: TargetIdentity::default(),
+            });
+        }
 
         // Use UI Automation exclusively for both focused-element identity and
         // selected text so we never read or overwrite the user's clipboard.
-        let (element_hash, _, selected_text) = inspect_uia_focused(pid, true);
+        let snap = inspect_uia_focused(pid, allow_selection, false, app_id.as_deref());
+        let element_hash = snap.element_hash;
+        let selection_range = snap.selection_range;
+        let selected_text = snap.selected_text;
+        let selection_unverifiable = snap.selection_unverifiable;
         let is_browser = app_id
             .as_deref()
             .is_some_and(crate::backend::native::browser::is_known_browser);
@@ -443,7 +791,18 @@ mod win_command {
                     GetWindowThreadProcessId(fg_after, Some(&mut pid_after));
                 }
             }
-            let (elem_after, _, selected_after) = inspect_uia_focused(pid_after, true);
+            // Verify foreground window and PID BEFORE reading any second-pass
+            // selection so a focus switch to a password manager never reads it.
+            if fg_after != fg || pid_after != pid {
+                log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
+                return Ok(CommandContext {
+                    frontmost,
+                    selected_text: None,
+                    target: TargetIdentity::default(),
+                });
+            }
+            let snap_after =
+                inspect_uia_focused(pid_after, allow_selection, false, app_id.as_deref());
             let url_after = if url_before.is_some() {
                 crate::backend::native::browser::get_frontmost_browser_url(
                     bundle,
@@ -453,10 +812,10 @@ mod win_command {
                 None
             };
 
-            if fg_after != fg
-                || pid_after != pid
-                || (element_hash.is_some() && elem_after.is_some() && elem_after != element_hash)
-                || selected_after != selected_text
+            if snap_after.element_hash != element_hash
+                || snap_after.selection_range != selection_range
+                || snap_after.selected_text != selected_text
+                || snap_after.selection_unverifiable != selection_unverifiable
                 || (url_before.is_some() && url_after != url_before)
             {
                 log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
@@ -479,6 +838,7 @@ mod win_command {
             (None, None)
         };
 
+        let selection_hash = selected_text.as_deref().map(fnv1a_hash_str);
         let target = TargetIdentity {
             app_id,
             pid: (pid != 0).then_some(pid),
@@ -486,6 +846,10 @@ mod win_command {
             element_hash,
             domain,
             document_hash,
+            selection_range,
+            selection_marker_bytes: None,
+            selection_hash,
+            selection_unverifiable,
         };
 
         Ok(CommandContext {
@@ -498,7 +862,11 @@ mod win_command {
     pub fn paste_command_output(
         text: &str,
         expected_target: &TargetIdentity,
+        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<CommandPasteOutcome, String> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(CommandPasteOutcome::Cancelled);
+        }
         if text.is_empty() {
             return Ok(CommandPasteOutcome::Pasted);
         }
@@ -508,9 +876,29 @@ mod win_command {
         if !expected_target.is_verifiable() {
             return Ok(CommandPasteOutcome::TargetChanged);
         }
+        // Require verifiable selection/caret endpoints (Win32 edit offsets or
+        // UIA document-relative start+end offsets across every selected range,
+        // including collapsed carets) so moving the caret or unreadable
+        // selections offer `[COPY]`.
+        if !expected_target.has_verified_selection_location()
+            || expected_target.selection_range.is_none()
+        {
+            log::warn!(target: "command", "command_paste_skipped reason=unverifiable_selection_location");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
 
-        let check_browser_url =
-            expected_target.domain.is_some() || expected_target.document_hash.is_some();
+        let is_known_browser = expected_target
+            .app_id
+            .as_deref()
+            .is_some_and(crate::backend::native::browser::is_known_browser);
+        if is_known_browser && expected_target.document_hash.is_none() {
+            log::warn!(target: "command", "command_paste_skipped reason=unverifiable_browser_document");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
+
+        let check_browser_url = is_known_browser
+            || expected_target.domain.is_some()
+            || expected_target.document_hash.is_some();
 
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() {
@@ -520,13 +908,29 @@ mod win_command {
             return Ok(CommandPasteOutcome::Unavailable);
         }
 
-        let (current, native_hwnd) = current_target_for_hwnd(fg, check_browser_url);
+        let (current, native_hwnd, accepts_paste) =
+            current_target_for_hwnd(fg, check_browser_url);
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(CommandPasteOutcome::Cancelled);
+        }
+        if current.selection_unverifiable {
+            log::warn!(target: "command", "command_paste_skipped reason=unverifiable_current_selection");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
         if !expected_target.matches(&current) {
             return Ok(CommandPasteOutcome::TargetChanged);
         }
+        // Enforce password-field and editability vetoes before element-bound
+        // insertion.
+        if accepts_paste != Some(true) {
+            log::warn!(target: "command", "command_paste_skipped reason=target_not_editable");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
 
-        // Tier 1: Direct replacement on a verified Unicode Win32 Edit/RichEdit
-        // control HWND via `EM_REPLACESEL`.
+        // Single element-bound replacement on a verified Unicode Win32
+        // Edit/RichEdit control HWND via `EM_REPLACESEL`. Targets without
+        // element-bound replacement (where only untargeted global `SendInput`
+        // would be available) return `Unavailable` so the overlay offers `[COPY]`.
         if let Some(hwnd_ctrl) = native_hwnd
             && is_direct_edit_control(hwnd_ctrl)
         {
@@ -537,6 +941,10 @@ mod win_command {
             let same_owner = Some(ctrl_pid) == expected_target.pid
                 && (hwnd_ctrl == fg || unsafe { IsChild(fg, hwnd_ctrl) }.as_bool());
             let style = unsafe { GetWindowLongW(hwnd_ctrl, GWL_STYLE) } as u32;
+            if (style & ES_PASSWORD) != 0 {
+                log::warn!(target: "command", "command_paste_blocked reason=native_password_field");
+                return Ok(CommandPasteOutcome::Unavailable);
+            }
             if same_owner
                 && unsafe { IsWindowEnabled(hwnd_ctrl) }.as_bool()
                 && unsafe { IsWindowUnicode(hwnd_ctrl) }.as_bool()
@@ -544,6 +952,29 @@ mod win_command {
             {
                 let mut wide: Vec<u16> = text.encode_utf16().collect();
                 wide.push(0);
+                if read_edit_selection_range(hwnd_ctrl) != expected_target.selection_range {
+                    return Ok(CommandPasteOutcome::TargetChanged);
+                }
+                if unsafe { GetForegroundWindow() } != fg {
+                    return Ok(CommandPasteOutcome::TargetChanged);
+                }
+                let mut fg_pid = 0u32;
+                let fg_thread = unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+                if fg_thread == 0 || Some(fg_pid) != expected_target.pid {
+                    return Ok(CommandPasteOutcome::TargetChanged);
+                }
+                let mut gui_info = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetGUIThreadInfo(fg_thread, &mut gui_info) }.is_err()
+                    || gui_info.hwndFocus != hwnd_ctrl
+                {
+                    return Ok(CommandPasteOutcome::TargetChanged);
+                }
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(CommandPasteOutcome::Cancelled);
+                }
                 let mut _result = 0usize;
                 let sent = unsafe {
                     SendMessageTimeoutW(
@@ -562,27 +993,8 @@ mod win_command {
             }
         }
 
-        // Tier 2: Standard Unicode `SendInput` typing into browsers, Electron,
-        // VS Code, modern WinUI apps, etc., after re-verifying foreground focus.
-        if expected_target
-            .app_id
-            .as_deref()
-            .is_some_and(super::is_known_terminal)
-            && (text.contains('\n') || text.contains('\r'))
-        {
-            log::warn!(target: "command", "command_paste_blocked reason=multiline_terminal");
-            return Ok(CommandPasteOutcome::Unavailable);
-        }
-        if unsafe { GetForegroundWindow() } != fg {
-            return Ok(CommandPasteOutcome::TargetChanged);
-        }
-        match super::type_text(text) {
-            Ok(()) => Ok(CommandPasteOutcome::Pasted),
-            Err(err) => {
-                log::warn!(target: "command", "command_paste_fallback reason=type_text_failed error={err}");
-                Ok(CommandPasteOutcome::Unavailable)
-            }
-        }
+        log::warn!(target: "command", "command_paste_fallback reason=no_element_bound_insertion_windows");
+        Ok(CommandPasteOutcome::Unavailable)
     }
 }
 
@@ -712,8 +1124,7 @@ pub fn type_text(text: &str) -> Result<(), String> {
                 LPARAM((1usize | (scan << 16) | (1usize << 30) | (1usize << 31)) as isize);
             send_console_msg(hwnd, WM_KEYDOWN, WPARAM(usize::from(vk.0)), down_lparam)?;
             send_console_msg(hwnd, WM_CHAR, WPARAM(ch as usize), down_lparam)?;
-            send_console_msg(hwnd, WM_KEYUP, WPARAM(usize::from(vk.0)), up_lparam)?;
-            Ok(())
+            send_console_msg(hwnd, WM_KEYUP, WPARAM(usize::from(vk.0)), up_lparam)
         };
 
     let mut batch: Vec<INPUT> = Vec::with_capacity(MAX_INPUTS_PER_BATCH);
@@ -1005,6 +1416,12 @@ mod macos {
     unsafe extern "C" {
         fn AXUIElementGetTypeID() -> usize;
         fn AXValueGetTypeID() -> usize;
+        fn AXTextMarkerGetTypeID() -> usize;
+        fn AXTextMarkerRangeGetTypeID() -> usize;
+        fn AXTextMarkerRangeCopyStartMarker(text_marker_range: *const c_void) -> *const c_void;
+        fn AXTextMarkerRangeCopyEndMarker(text_marker_range: *const c_void) -> *const c_void;
+        fn AXTextMarkerGetLength(marker: *const c_void) -> isize;
+        fn AXTextMarkerGetBytePtr(marker: *const c_void) -> *const u8;
         fn AXValueGetValue(
             value: *const c_void,
             value_type: u32,
@@ -1030,6 +1447,11 @@ mod macos {
             element: *const c_void,
             attribute: CFStringRef,
             value: *const c_void,
+        ) -> i32;
+        fn AXUIElementIsAttributeSettable(
+            element: *const c_void,
+            attribute: CFStringRef,
+            settable: *mut u8,
         ) -> i32;
         fn AXUIElementCopyParameterizedAttributeValue(
             element: *const c_void,
@@ -1104,36 +1526,283 @@ mod macos {
         }
     }
 
-    /// Reads the focused window hash, focused UI element hash, selected text,
-    /// and (for browsers) active `AXWebArea.AXURL` via Accessibility for a
-    /// specific application `pid`, without ever touching the clipboard.
-    fn inspect_ax_for_pid(
-        pid: i32,
-        read_selection: bool,
-        read_browser_url: bool,
-    ) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
+    #[derive(Default)]
+    struct AxFocusSnapshot {
+        window_id: Option<u64>,
+        element_hash: Option<u64>,
+        selection_range: Option<(u64, u64)>,
+        selection_marker_bytes: Option<(Vec<u8>, Vec<u8>)>,
+        selected_text: Option<String>,
+        selection_unverifiable: bool,
+        ax_url: Option<String>,
+        focused_accepts_paste: Option<bool>,
+    }
+
+    unsafe fn ax_is_attr_settable(
+        elem: *const c_void,
+        attr: &'static str,
+        deadline: Instant,
+    ) -> bool {
         use core_foundation::base::TCFType as _;
         use core_foundation::string::CFString;
 
+        if !unsafe { prepare_ax_call(elem, deadline) } {
+            return false;
+        }
+        let key = CFString::from_static_string(attr);
+        let mut settable: u8 = 0;
+        let err = unsafe {
+            AXUIElementIsAttributeSettable(elem, key.as_concrete_TypeRef(), &mut settable)
+        };
+        err == 0 && settable != 0 && Instant::now() < deadline
+    }
+
+    unsafe fn ax_copy_bool(
+        elem: *const c_void,
+        attr: &'static str,
+        deadline: Instant,
+    ) -> Option<bool> {
+        use core_foundation::base::TCFType as _;
+        use core_foundation::boolean::CFBoolean;
+
+        let val = unsafe { ax_copy_attr(elem, attr, deadline)? };
+        if unsafe { CFGetTypeID(val.as_ptr()) } != CFBoolean::type_id() as usize {
+            return None;
+        }
+        let cf_bool = unsafe { CFBoolean::wrap_under_get_rule(val.as_ptr().cast()) };
+        Some(bool::from(cf_bool))
+    }
+
+    unsafe fn ax_copy_i64(
+        elem: *const c_void,
+        attr: &'static str,
+        deadline: Instant,
+    ) -> Option<i64> {
+        use core_foundation::base::TCFType as _;
+        use core_foundation::number::CFNumber;
+
+        let val = unsafe { ax_copy_attr(elem, attr, deadline)? };
+        if unsafe { CFGetTypeID(val.as_ptr()) } != CFNumber::type_id() as usize {
+            return None;
+        }
+        let cf_num = unsafe { CFNumber::wrap_under_get_rule(val.as_ptr().cast()) };
+        cf_num.to_i64()
+    }
+
+    /// Inspects the app's `AXMenuBar` for a `Cmd+V` Paste menu item and
+    /// returns its `AXEnabled` state without opening any menu.
+    unsafe fn ax_menu_bar_paste_enabled(app_elem: *const c_void, deadline: Instant) -> Option<bool> {
+        let menu_bar = unsafe { ax_copy_element(app_elem, "AXMenuBar", deadline)? };
+        let top_arr = unsafe { ax_copy_attr(menu_bar.as_ptr(), "AXChildren", deadline)? };
+        if unsafe { CFGetTypeID(top_arr.as_ptr()) != CFArrayGetTypeID() } {
+            return None;
+        }
+        let ax_type = unsafe { AXUIElementGetTypeID() };
+        let top_count = unsafe { CFArrayGetCount(top_arr.as_ptr()) }.min(16);
+        // Skip index 0 (Apple menu) and scan top-level menus for Cmd+V.
+        for top_idx in 1..top_count {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let bar_item = unsafe { CFArrayGetValueAtIndex(top_arr.as_ptr(), top_idx) };
+            if bar_item.is_null() || unsafe { CFGetTypeID(bar_item) != ax_type } {
+                continue;
+            }
+            let Some(bar_ref) = (unsafe { CfRef::retain_borrowed(bar_item) }) else {
+                continue;
+            };
+            let Some(sub_arr) = (unsafe { ax_copy_attr(bar_ref.as_ptr(), "AXChildren", deadline) })
+            else {
+                continue;
+            };
+            if unsafe { CFGetTypeID(sub_arr.as_ptr()) != CFArrayGetTypeID() }
+                || unsafe { CFArrayGetCount(sub_arr.as_ptr()) } <= 0
+            {
+                continue;
+            }
+            let menu_ptr = unsafe { CFArrayGetValueAtIndex(sub_arr.as_ptr(), 0) };
+            if menu_ptr.is_null() || unsafe { CFGetTypeID(menu_ptr) != ax_type } {
+                continue;
+            }
+            let Some(menu_ref) = (unsafe { CfRef::retain_borrowed(menu_ptr) }) else {
+                continue;
+            };
+            let Some(items_arr) =
+                (unsafe { ax_copy_attr(menu_ref.as_ptr(), "AXChildren", deadline) })
+            else {
+                continue;
+            };
+            if unsafe { CFGetTypeID(items_arr.as_ptr()) != CFArrayGetTypeID() } {
+                continue;
+            }
+            let item_count = unsafe { CFArrayGetCount(items_arr.as_ptr()) }.min(40);
+            for idx in 0..item_count {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let item_ptr = unsafe { CFArrayGetValueAtIndex(items_arr.as_ptr(), idx) };
+                if item_ptr.is_null() || unsafe { CFGetTypeID(item_ptr) != ax_type } {
+                    continue;
+                }
+                let Some(item_ref) = (unsafe { CfRef::retain_borrowed(item_ptr) }) else {
+                    continue;
+                };
+                let Some(cmd_char) =
+                    (unsafe { ax_copy_string(item_ref.as_ptr(), "AXMenuItemCmdChar", deadline) })
+                else {
+                    continue;
+                };
+                if !cmd_char.eq_ignore_ascii_case("v") {
+                    continue;
+                }
+                // On macOS AX, modifier mask 0 means plain Command (`Cmd+V`).
+                let mods =
+                    unsafe { ax_copy_i64(item_ref.as_ptr(), "AXMenuItemCmdModifiers", deadline) }
+                        .unwrap_or(0);
+                if mods == 0 {
+                    return unsafe { ax_copy_bool(item_ref.as_ptr(), "AXEnabled", deadline) };
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns true when the currently focused destination can accept text
+    /// insertion via `Cmd+V`. Rejects read-only web pages, non-editable static
+    /// views, disabled controls, and secure fields so Command Mode offers the
+    /// `[COPY]` fallback instead of silently discarding output.
+    unsafe fn focused_element_accepts_paste(
+        app_elem: *const c_void,
+        focused: Option<&CfRef>,
+        bundle_id: &str,
+        deadline: Instant,
+    ) -> bool {
+        if let Some(f) = focused {
+            let role = unsafe { ax_copy_string(f.as_ptr(), "AXRole", deadline) };
+            let subrole = unsafe { ax_copy_string(f.as_ptr(), "AXSubrole", deadline) };
+            if ax_role_is_secure(role.as_deref(), subrole.as_deref()) {
+                return false;
+            }
+            if unsafe { ax_copy_bool(f.as_ptr(), "AXEnabled", deadline) } == Some(false) {
+                return false;
+            }
+            if unsafe { ax_is_attr_settable(f.as_ptr(), "AXSelectedText", deadline) } {
+                return true;
+            }
+            if unsafe { ax_copy_bool(f.as_ptr(), "AXEditable", deadline) } == Some(true) {
+                return true;
+            }
+            let non_text_value_role = matches!(
+                role.as_deref(),
+                Some(
+                    "AXSlider"
+                        | "AXCheckBox"
+                        | "AXRadioButton"
+                        | "AXScrollBar"
+                        | "AXSplitter"
+                        | "AXPopUpButton"
+                        | "AXIncrementor"
+                        | "AXButton"
+                        | "AXDisclosureTriangle"
+                )
+            );
+            if !non_text_value_role
+                && unsafe { ax_is_attr_settable(f.as_ptr(), "AXValue", deadline) }
+            {
+                return true;
+            }
+            // Known read-only or non-editable roles (including read-only
+            // AXTextField/AXTextArea whose AXValue/AXSelectedText are not
+            // settable, and read-only web/document selections).
+            if matches!(
+                role.as_deref(),
+                Some(
+                    "AXWebArea"
+                        | "AXStaticText"
+                        | "AXHeading"
+                        | "AXLink"
+                        | "AXImage"
+                        | "AXDocument"
+                        | "AXScrollArea"
+                        | "AXList"
+                        | "AXTable"
+                        | "AXOutline"
+                        | "AXRow"
+                        | "AXColumn"
+                        | "AXCell"
+                        | "AXButton"
+                        | "AXRadioButton"
+                        | "AXCheckBox"
+                        | "AXPopUpButton"
+                        | "AXMenuButton"
+                        | "AXTabGroup"
+                        | "AXToolbar"
+                        | "AXSlider"
+                        | "AXScrollBar"
+                        | "AXSplitter"
+                        | "AXIncrementor"
+                        | "AXDisclosureTriangle"
+                        | "AXTextField"
+                        | "AXTextArea"
+                        | "AXComboBox"
+                )
+            ) {
+                return false;
+            }
+        }
+
+        // Terminals accept single-line Cmd+V even when exposing only a custom
+        // canvas view (multiline output was already gated earlier).
+        if super::is_known_terminal(bundle_id) {
+            return true;
+        }
+        // In browsers, a bare window or non-editable container (AXGroup/etc.)
+        // without settable text attributes is not an editable text destination.
+        if crate::backend::native::browser::is_known_browser(bundle_id) {
+            return false;
+        }
+        // Custom GPU/native editors (e.g. Zed) expose Paste via the Edit menu.
+        (unsafe { ax_menu_bar_paste_enabled(app_elem, deadline) }) == Some(true)
+    }
+
+    /// Reads the focused window hash, focused UI element hash, selection
+    /// range/text, (for browsers) active `AXWebArea.AXURL`, and (when pasting)
+    /// destination editability via Accessibility for a specific application
+    /// `pid`, without ever touching the clipboard.
+    fn inspect_ax_for_pid(
+        pid: i32,
+        bundle_id: &str,
+        read_selection: bool,
+        read_browser_url: bool,
+        check_paste_capable: bool,
+    ) -> AxFocusSnapshot {
+        use core_foundation::base::TCFType as _;
+        use core_foundation::string::CFString;
+
+        let unverifiable_snap = || AxFocusSnapshot {
+            selection_unverifiable: true,
+            ..AxFocusSnapshot::default()
+        };
+
         if pid <= 0 || !crate::backend::native::permissions::check_accessibility() {
-            return (None, None, None, None);
+            return unverifiable_snap();
         }
 
         unsafe {
             let Some(app_elem) = CfRef::from_owned(AXUIElementCreateApplication(pid).cast()) else {
-                return (None, None, None, None);
+                return unverifiable_snap();
             };
-            let url_deadline = Instant::now() + Duration::from_millis(60);
 
-            let read_once = |app_elem: *const c_void|
-             -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
+            let read_once = |app_elem: *const c_void| -> AxFocusSnapshot {
+                let deadline = Instant::now() + Duration::from_millis(120);
                 let window_attr = CFString::from_static_string("AXFocusedWindow");
                 let mut win_ref: *const c_void = std::ptr::null();
-                let window = if AXUIElementCopyAttributeValue(
-                    app_elem,
-                    window_attr.as_concrete_TypeRef(),
-                    &mut win_ref,
-                ) == 0
+                let window = if prepare_ax_call(app_elem, deadline)
+                    && AXUIElementCopyAttributeValue(
+                        app_elem,
+                        window_attr.as_concrete_TypeRef(),
+                        &mut win_ref,
+                    ) == 0
                     && !win_ref.is_null()
                 {
                     CfRef::from_owned(win_ref)
@@ -1144,11 +1813,12 @@ mod macos {
 
                 let focused_attr = CFString::from_static_string("AXFocusedUIElement");
                 let mut focused_raw: *const c_void = std::ptr::null();
-                let focused = if AXUIElementCopyAttributeValue(
-                    app_elem,
-                    focused_attr.as_concrete_TypeRef(),
-                    &mut focused_raw,
-                ) == 0
+                let focused = if prepare_ax_call(app_elem, deadline)
+                    && AXUIElementCopyAttributeValue(
+                        app_elem,
+                        focused_attr.as_concrete_TypeRef(),
+                        &mut focused_raw,
+                    ) == 0
                     && !focused_raw.is_null()
                 {
                     CfRef::from_owned(focused_raw)
@@ -1156,51 +1826,104 @@ mod macos {
                     None
                 };
                 let element_hash = focused.as_ref().map(|f| CFHash(f.as_ptr()) as u64);
-                let selected = if read_selection {
-                    focused
-                        .as_ref()
-                        .and_then(|f| read_selected_text_from_element(f.as_ptr()))
-                } else {
-                    None
-                };
+                let (selection_range, selection_marker_bytes, selected_text, selection_unverifiable) =
+                    if read_selection {
+                        focused
+                            .as_ref()
+                            .map(|f| read_selected_text_and_range_from_element(f.as_ptr(), deadline))
+                            .unwrap_or((None, None, None, true))
+                    } else {
+                        (None, None, None, true)
+                    };
                 let ax_url = if read_browser_url {
-                    window.as_ref().and_then(|w| {
-                        ax_web_area_url(focused.as_ref(), w, url_deadline)
-                    })
+                    window
+                        .as_ref()
+                        .and_then(|w| ax_web_area_url(focused.as_ref(), w, deadline))
                 } else {
                     None
                 };
-                (window_id, element_hash, selected, ax_url)
+                let focused_accepts_paste = check_paste_capable.then(|| {
+                    let paste_deadline = Instant::now() + Duration::from_millis(100);
+                    focused_element_accepts_paste(
+                        app_elem,
+                        focused.as_ref(),
+                        bundle_id,
+                        paste_deadline,
+                    )
+                });
+                AxFocusSnapshot {
+                    window_id,
+                    element_hash,
+                    selection_range,
+                    selection_marker_bytes,
+                    selected_text,
+                    selection_unverifiable,
+                    ax_url,
+                    focused_accepts_paste,
+                }
             };
 
             if read_browser_url {
                 // Wake up Chrome / Zen / Firefox AX trees immediately so
-                // `AXFocusedUIElement` and `AXWebArea.AXURL` populate.
-                enable_app_accessibility(app_elem.as_ptr(), None);
+                // `AXFocusedUIElement` and `AXWebArea.AXURL` populate, with a
+                // tight messaging timeout so a hung browser never stalls capture.
+                enable_app_accessibility(
+                    app_elem.as_ptr(),
+                    Some(Instant::now() + Duration::from_millis(120)),
+                );
             }
 
             let mut result = read_once(app_elem.as_ptr());
-            let focused_is_window = result.0.is_some() && result.0 == result.1;
+            let needs_wakeup = |snap: &AxFocusSnapshot| -> bool {
+                let focused_is_window = snap.window_id.is_some()
+                    && snap.window_id == snap.element_hash;
+                snap.element_hash.is_none()
+                    || focused_is_window
+                    || (read_browser_url && snap.ax_url.is_none())
+            };
+
             // Electron/Chromium/Gecko apps lazily build their AX tree when
             // `AXEnhancedUserInterface` / `AXManualAccessibility` are set.
-            if result.1.is_none()
-                || focused_is_window
-                || (read_selection && result.2.is_none())
-                || (read_browser_url && result.3.is_none())
+            if needs_wakeup(&result)
+                || (read_selection && (result.selected_text.is_none() || result.selection_unverifiable))
             {
-                enable_app_accessibility(app_elem.as_ptr(), None);
-                let retry = read_once(app_elem.as_ptr());
-                if retry.0.is_some() {
-                    result.0 = retry.0;
-                }
-                if retry.1.is_some() {
-                    result.1 = retry.1;
-                }
-                if retry.2.is_some() {
-                    result.2 = retry.2;
-                }
-                if retry.3.is_some() {
-                    result.3 = retry.3;
+                enable_app_accessibility(
+                    app_elem.as_ptr(),
+                    Some(Instant::now() + Duration::from_millis(120)),
+                );
+                let max_attempts = if !check_paste_capable && needs_wakeup(&result) {
+                    10
+                } else {
+                    1
+                };
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    let retry = read_once(app_elem.as_ptr());
+                    let retry_better = retry.element_hash.is_some()
+                        && (result.element_hash.is_none()
+                            || (result.window_id.is_some()
+                                && result.window_id == result.element_hash
+                                && retry.element_hash != retry.window_id)
+                            || (read_browser_url && result.ax_url.is_none() && retry.ax_url.is_some())
+                            || (read_selection
+                                && result.selected_text.is_none()
+                                && retry.selected_text.is_some())
+                            || (read_selection
+                                && result.selection_unverifiable
+                                && !retry.selection_unverifiable)
+                            || (read_selection
+                                && result.selection_range.is_none()
+                                && result.selection_marker_bytes.is_none()
+                                && (retry.selection_range.is_some()
+                                    || retry.selection_marker_bytes.is_some())));
+                    if retry_better {
+                        result = retry;
+                    }
+                    if !needs_wakeup(&result) {
+                        break;
+                    }
                 }
             }
 
@@ -1208,81 +1931,206 @@ mod macos {
         }
     }
 
-    unsafe fn read_selected_text_from_element(focused: *const c_void) -> Option<String> {
+    /// Reads exact start and end byte payloads from an `AXTextMarkerRangeRef`,
+    /// returning `None` if the object is not a valid marker range or either
+    /// marker is empty or oversized. Comparing raw marker bytes avoids
+    /// `CFHash(AXTextMarkerRangeRef)` collisions across distinct offsets of
+    /// equal length.
+    unsafe fn copy_ax_marker_range_bytes(marker_range: *const c_void) -> Option<(Vec<u8>, Vec<u8>)> {
+        const MAX_MARKER_BYTES: usize = 4096;
+
+        if marker_range.is_null()
+            || unsafe { CFGetTypeID(marker_range) != AXTextMarkerRangeGetTypeID() }
+        {
+            return None;
+        }
+        let start = unsafe { CfRef::from_owned(AXTextMarkerRangeCopyStartMarker(marker_range))? };
+        let end = unsafe { CfRef::from_owned(AXTextMarkerRangeCopyEndMarker(marker_range))? };
+        let marker_type = unsafe { AXTextMarkerGetTypeID() };
+        if unsafe { CFGetTypeID(start.as_ptr()) != marker_type }
+            || unsafe { CFGetTypeID(end.as_ptr()) != marker_type }
+        {
+            return None;
+        }
+        let start_len = unsafe { AXTextMarkerGetLength(start.as_ptr()) };
+        let end_len = unsafe { AXTextMarkerGetLength(end.as_ptr()) };
+        if start_len <= 0
+            || end_len <= 0
+            || (start_len as usize) > MAX_MARKER_BYTES
+            || (end_len as usize) > MAX_MARKER_BYTES
+        {
+            return None;
+        }
+        let start_ptr = unsafe { AXTextMarkerGetBytePtr(start.as_ptr()) };
+        let end_ptr = unsafe { AXTextMarkerGetBytePtr(end.as_ptr()) };
+        if start_ptr.is_null() || end_ptr.is_null() {
+            return None;
+        }
+        let start_bytes =
+            unsafe { std::slice::from_raw_parts(start_ptr, start_len as usize) }.to_vec();
+        let end_bytes = unsafe { std::slice::from_raw_parts(end_ptr, end_len as usize) }.to_vec();
+        Some((start_bytes, end_bytes))
+    }
+
+    /// Reads `(AXSelectedTextRange, AXSelectedTextMarkerRange bytes, selected_text, selection_unverifiable)`
+    /// from a focused AX element, failing closed for secure password fields,
+    /// elements whose role or caret/selection location cannot be verified, or
+    /// non-collapsed selections whose text could not be recovered.
+    unsafe fn read_selected_text_and_range_from_element(
+        focused: *const c_void,
+        deadline: Instant,
+    ) -> (
+        Option<(u64, u64)>,
+        Option<(Vec<u8>, Vec<u8>)>,
+        Option<String>,
+        bool,
+    ) {
         use core_foundation::base::TCFType as _;
         use core_foundation::string::CFString;
 
-        // 1. Direct AXSelectedText attribute.
-        let selected_attr = CFString::from_static_string("AXSelectedText");
-        let mut value: *const c_void = std::ptr::null();
-        let err = unsafe {
-            AXUIElementCopyAttributeValue(
-                focused,
-                selected_attr.as_concrete_TypeRef(),
-                &mut value,
-            )
+        let Some(role) = (unsafe { ax_copy_string(focused, "AXRole", deadline) }) else {
+            return (None, None, None, true);
         };
-        if err == 0 && !value.is_null() {
-            if unsafe { CFGetTypeID(value) == CFStringGetTypeID() } {
-                let cf_str = unsafe { CFString::wrap_under_create_rule(value.cast()) };
-                let text = cf_str.to_string();
-                if !text.is_empty() {
-                    return Some(text);
+        let subrole = unsafe { ax_copy_string(focused, "AXSubrole", deadline) };
+        if ax_role_is_secure(Some(role.as_str()), subrole.as_deref()) {
+            log::warn!(target: "command", "selection_read_skipped reason=secure_field");
+            return (None, None, None, true);
+        }
+
+        // 1. Read AXSelectedTextRange (covers both caret position and selection range).
+        let range_ref = unsafe { ax_copy_attr(focused, "AXSelectedTextRange", deadline) };
+        let selection_range = range_ref.as_ref().and_then(|r| {
+            if unsafe { CFGetTypeID(r.as_ptr()) != AXValueGetTypeID() } {
+                return None;
+            }
+            let mut range = AxRange::default();
+            let ok = unsafe {
+                AXValueGetValue(
+                    r.as_ptr(),
+                    K_AX_VALUE_TYPE_CF_RANGE,
+                    (&mut range as *mut AxRange).cast(),
+                ) != 0
+            };
+            (ok && range.location >= 0 && range.length >= 0)
+                .then_some((range.location as u64, range.length as u64))
+        });
+
+        // 2. Direct AXSelectedText attribute.
+        let mut selected_text = None;
+        if unsafe { prepare_ax_call(focused, deadline) } {
+            let selected_attr = CFString::from_static_string("AXSelectedText");
+            let mut value: *const c_void = std::ptr::null();
+            let err = unsafe {
+                AXUIElementCopyAttributeValue(
+                    focused,
+                    selected_attr.as_concrete_TypeRef(),
+                    &mut value,
+                )
+            };
+            if err == 0 && !value.is_null() {
+                if unsafe { CFGetTypeID(value) == CFStringGetTypeID() } {
+                    let cf_str = unsafe { CFString::wrap_under_create_rule(value.cast()) };
+                    let text = cf_str.to_string();
+                    if !text.is_empty() {
+                        selected_text = Some(text);
+                    }
+                } else {
+                    unsafe { CFRelease(value) };
                 }
-            } else {
-                unsafe { CFRelease(value) };
             }
         }
 
-        // 2. Parameterized AXSelectedTextRange -> AXStringForRange (covers many
-        // WebKit, Safari, Chrome, and Electron text views without touching clipboard).
-        let range_attr = CFString::from_static_string("AXSelectedTextRange");
-        let mut range_val: *const c_void = std::ptr::null();
-        let err = unsafe {
-            AXUIElementCopyAttributeValue(
-                focused,
-                range_attr.as_concrete_TypeRef(),
-                &mut range_val,
-            )
-        };
-        if err != 0 || range_val.is_null() {
-            return None;
+        // 3. Parameterized AXStringForRange fallback using the already-copied
+        // AXSelectedTextRange (covers WebKit, Safari, Chrome, and Electron).
+        if selected_text.is_none()
+            && selection_range.is_some_and(|(_, len)| len > 0)
+            && let Some(ref r_ref) = range_ref
+            && unsafe { prepare_ax_call(focused, deadline) }
+        {
+            let string_for_range = CFString::from_static_string("AXStringForRange");
+            let mut ranged_text: *const c_void = std::ptr::null();
+            let err = unsafe {
+                AXUIElementCopyParameterizedAttributeValue(
+                    focused,
+                    string_for_range.as_concrete_TypeRef(),
+                    r_ref.as_ptr(),
+                    &mut ranged_text,
+                )
+            };
+            if err == 0 && !ranged_text.is_null() {
+                if unsafe { CFGetTypeID(ranged_text) == CFStringGetTypeID() } {
+                    let cf_str = unsafe { CFString::wrap_under_create_rule(ranged_text.cast()) };
+                    let text = cf_str.to_string();
+                    if !text.is_empty() {
+                        selected_text = Some(text);
+                    }
+                } else {
+                    unsafe { CFRelease(ranged_text) };
+                }
+            }
         }
 
-        let string_for_range = CFString::from_static_string("AXStringForRange");
-        let mut ranged_text: *const c_void = std::ptr::null();
-        let err = unsafe {
-            AXUIElementCopyParameterizedAttributeValue(
-                focused,
-                string_for_range.as_concrete_TypeRef(),
-                range_val,
-                &mut ranged_text,
-            )
+        // 4. If `AXSelectedTextRange` was unavailable on a web/contenteditable
+        // element, capture the full start and end marker bytes from
+        // `AXSelectedTextMarkerRange` (for both selections and collapsed carets)
+        // so moving the caret or identical text elsewhere never collides.
+        let selection_marker_bytes = if selection_range.is_none()
+            && let Some(marker_range) =
+                (unsafe { ax_copy_attr(focused, "AXSelectedTextMarkerRange", deadline) })
+        {
+            unsafe { copy_ax_marker_range_bytes(marker_range.as_ptr()) }
+        } else {
+            None
         };
-        unsafe { CFRelease(range_val) };
-        if err != 0 || ranged_text.is_null() {
-            return None;
+
+        let non_collapsed_selection = selection_range.is_some_and(|(_, len)| len > 0)
+            || selection_marker_bytes
+                .as_ref()
+                .is_some_and(|(start, end)| start != end);
+        let collapsed_with_text = (selection_range.is_some_and(|(_, len)| len == 0)
+            || selection_marker_bytes
+                .as_ref()
+                .is_some_and(|(start, end)| start == end))
+            && selected_text.is_some();
+        let selection_unverifiable = (selection_range.is_none() && selection_marker_bytes.is_none())
+            || (non_collapsed_selection && selected_text.is_none())
+            || collapsed_with_text;
+
+        if selection_unverifiable {
+            return (None, None, None, true);
         }
 
-        if unsafe { CFGetTypeID(ranged_text) != CFStringGetTypeID() } {
-            unsafe { CFRelease(ranged_text) };
-            return None;
-        }
-        let cf_str = unsafe { CFString::wrap_under_create_rule(ranged_text.cast()) };
-        let text = cf_str.to_string();
-        (!text.is_empty()).then_some(text)
+        (
+            selection_range,
+            selection_marker_bytes,
+            selected_text,
+            false,
+        )
     }
 
-    fn current_target_identity(include_browser_url: bool) -> TargetIdentity {
+    fn current_target_identity_for_paste(
+        include_browser_url: bool,
+    ) -> (TargetIdentity, Option<bool>) {
         let Some((frontmost, pid)) = frontmost_app_and_pid() else {
-            return TargetIdentity::default();
+            return (TargetIdentity::default(), None);
         };
         let is_browser = include_browser_url
             && crate::backend::native::browser::is_known_browser(&frontmost.bundle_id);
-        let (window_id, element_hash, _, ax_url) = inspect_ax_for_pid(pid, false, is_browser);
+        let allow_selection =
+            !is_secure_event_input_enabled() && !is_sensitive_bundle(&frontmost.bundle_id);
+        let mut snap = inspect_ax_for_pid(
+            pid,
+            &frontmost.bundle_id,
+            allow_selection,
+            is_browser,
+            true,
+        );
+        let used_applescript = is_browser
+            && snap.ax_url.is_none()
+            && crate::backend::native::browser::supports_applescript_url(&frontmost.bundle_id);
         let url = if is_browser {
-            ax_url.or_else(|| {
-                crate::backend::native::browser::supports_applescript_url(&frontmost.bundle_id)
+            snap.ax_url.clone().or_else(|| {
+                used_applescript
                     .then(|| {
                         crate::backend::native::browser::get_frontmost_browser_url(
                             &frontmost.bundle_id,
@@ -1294,16 +2142,239 @@ mod macos {
         } else {
             None
         };
+        if used_applescript {
+            // Re-verify frontmost app, window, focused field, and selection
+            // after slow AppleScript URL lookup.
+            let Some((frontmost_after, pid_after)) = frontmost_app_and_pid() else {
+                return (TargetIdentity::default(), None);
+            };
+            if pid_after != pid || frontmost_after.bundle_id != frontmost.bundle_id {
+                return (TargetIdentity::default(), None);
+            }
+            let allow_after = !is_secure_event_input_enabled()
+                && !is_sensitive_bundle(&frontmost_after.bundle_id);
+            snap = inspect_ax_for_pid(
+                pid_after,
+                &frontmost_after.bundle_id,
+                allow_after,
+                false,
+                true,
+            );
+        }
         let domain = url.as_deref().and_then(crate::backend::browser_domain);
         let document_hash = url.as_deref().map(fnv1a_hash_str);
-        TargetIdentity {
-            app_id: Some(frontmost.bundle_id),
-            pid: (pid > 0).then_some(pid as u32),
-            window_id,
-            element_hash,
-            domain,
-            document_hash,
+        let selection_hash = snap.selected_text.as_deref().map(fnv1a_hash_str);
+        (
+            TargetIdentity {
+                app_id: Some(frontmost.bundle_id),
+                pid: (pid > 0).then_some(pid as u32),
+                window_id: snap.window_id,
+                element_hash: snap.element_hash,
+                domain,
+                document_hash,
+                selection_range: snap.selection_range,
+                selection_marker_bytes: snap.selection_marker_bytes,
+                selection_hash,
+                selection_unverifiable: !allow_selection || snap.selection_unverifiable,
+            },
+            snap.focused_accepts_paste,
+        )
+    }
+
+    enum FinalTargetCheck {
+        Ready,
+        TargetChanged,
+        Unverifiable,
+    }
+
+    /// Single-shot, zero-sleep re-verification of app, PID, window, focused UI
+    /// element, selection/caret, browser URL (when exposed via AX), and
+    /// editability run directly on the main thread immediately before `Cmd+V`
+    /// so no main-queue hop separates final focus verification from key
+    /// synthesis. Returns `Unverifiable` whenever final focus cannot be proven
+    /// (e.g. own-process target, AX timeout, missing focused element on a
+    /// non-terminal, or read-only/secure control) so the overlay offers `[COPY]`.
+    fn recheck_target_on_main_before_cmd_v(expected: &TargetIdentity) -> FinalTargetCheck {
+        use core_foundation::base::TCFType as _;
+        use core_foundation::string::CFString;
+
+        if is_secure_event_input_enabled() {
+            return FinalTargetCheck::Unverifiable;
         }
+        let Some((frontmost, pid)) = frontmost_app_and_pid() else {
+            return FinalTargetCheck::TargetChanged;
+        };
+        if pid <= 0
+            || expected.pid != Some(pid as u32)
+            || expected.app_id.as_deref() != Some(frontmost.bundle_id.as_str())
+        {
+            return FinalTargetCheck::TargetChanged;
+        }
+        // Never issue synchronous AX IPC against our own process from our own
+        // main thread (AppKit services AX on the main thread and would deadlock).
+        if pid == std::process::id() as i32
+            || is_sensitive_bundle(&frontmost.bundle_id)
+            || !crate::backend::native::permissions::check_accessibility()
+        {
+            return FinalTargetCheck::Unverifiable;
+        }
+
+        let Some(app_elem) = (unsafe { CfRef::from_owned(AXUIElementCreateApplication(pid).cast()) })
+        else {
+            return FinalTargetCheck::Unverifiable;
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let window_attr = CFString::from_static_string("AXFocusedWindow");
+        let focused_attr = CFString::from_static_string("AXFocusedUIElement");
+        let read_window_and_focus = || -> (Option<CfRef>, Option<u64>, Option<CfRef>, Option<u64>) {
+            let mut win_ref: *const c_void = std::ptr::null();
+            let window = unsafe {
+                if prepare_ax_call(app_elem.as_ptr(), deadline)
+                    && AXUIElementCopyAttributeValue(
+                        app_elem.as_ptr(),
+                        window_attr.as_concrete_TypeRef(),
+                        &mut win_ref,
+                    ) == 0
+                    && !win_ref.is_null()
+                {
+                    CfRef::from_owned(win_ref)
+                } else {
+                    None
+                }
+            };
+            let window_id = window.as_ref().map(|w| unsafe { CFHash(w.as_ptr()) } as u64);
+
+            let mut focused_raw: *const c_void = std::ptr::null();
+            let focused = unsafe {
+                if prepare_ax_call(app_elem.as_ptr(), deadline)
+                    && AXUIElementCopyAttributeValue(
+                        app_elem.as_ptr(),
+                        focused_attr.as_concrete_TypeRef(),
+                        &mut focused_raw,
+                    ) == 0
+                    && !focused_raw.is_null()
+                {
+                    CfRef::from_owned(focused_raw)
+                } else {
+                    None
+                }
+            };
+            let element_hash = focused.as_ref().map(|f| unsafe { CFHash(f.as_ptr()) } as u64);
+            (window, window_id, focused, element_hash)
+        };
+
+        let (window, window_id, focused, element_hash) = read_window_and_focus();
+        if window_id.is_none() {
+            return if expected.window_id.is_some() {
+                FinalTargetCheck::TargetChanged
+            } else {
+                FinalTargetCheck::Unverifiable
+            };
+        }
+        if focused.is_none() {
+            return if expected.element_hash.is_some() {
+                FinalTargetCheck::TargetChanged
+            } else {
+                FinalTargetCheck::Unverifiable
+            };
+        }
+        if window_id != expected.window_id || element_hash != expected.element_hash {
+            return FinalTargetCheck::TargetChanged;
+        }
+
+        if !unsafe {
+            focused_element_accepts_paste(
+                app_elem.as_ptr(),
+                focused.as_ref(),
+                &frontmost.bundle_id,
+                deadline,
+            )
+        } {
+            return FinalTargetCheck::Unverifiable;
+        }
+
+        let is_known_browser = crate::backend::native::browser::is_known_browser(&frontmost.bundle_id);
+        let (current_domain, current_document_hash) =
+            if is_known_browser || expected.domain.is_some() || expected.document_hash.is_some() {
+                if !is_known_browser {
+                    return FinalTargetCheck::TargetChanged;
+                }
+                let Some(ref win) = window else {
+                    return FinalTargetCheck::Unverifiable;
+                };
+                let Some(ax_url) = (unsafe { ax_web_area_url(focused.as_ref(), win, deadline) })
+                else {
+                    return FinalTargetCheck::Unverifiable;
+                };
+                (
+                    crate::backend::browser_domain(&ax_url),
+                    Some(fnv1a_hash_str(&ax_url)),
+                )
+            } else {
+                (None, None)
+            };
+
+        // Re-read the focused window, focused element, and caret/selection
+        // AFTER editability and browser URL queries finish so a field switch
+        // or caret move during those AX calls cannot slip through before Cmd+V.
+        let (_window_final, window_id_final, focused_final, element_hash_final) =
+            read_window_and_focus();
+        if window_id_final.is_none() || focused_final.is_none() {
+            return FinalTargetCheck::Unverifiable;
+        }
+        if window_id_final != window_id || element_hash_final != element_hash {
+            return FinalTargetCheck::TargetChanged;
+        }
+
+        let (selection_range, selection_marker_bytes, selected_text, selection_unverifiable) =
+            focused_final
+                .as_ref()
+                .map(|f| unsafe { read_selected_text_and_range_from_element(f.as_ptr(), deadline) })
+                .unwrap_or((None, None, None, true));
+
+        if selection_unverifiable
+            || (selection_range.is_none() && selection_marker_bytes.is_none())
+        {
+            return FinalTargetCheck::Unverifiable;
+        }
+
+        // Re-verify the focused window and element AFTER the selection read
+        // itself (the prior element handle could still report its old selection
+        // if focus moved to another field in the same app mid-read).
+        let (_window_post_sel, window_id_post_sel, focused_post_sel, element_hash_post_sel) =
+            read_window_and_focus();
+        if window_id_post_sel.is_none() || focused_post_sel.is_none() {
+            return FinalTargetCheck::Unverifiable;
+        }
+        if window_id_post_sel != window_id_final || element_hash_post_sel != element_hash_final {
+            return FinalTargetCheck::TargetChanged;
+        }
+
+        let current = TargetIdentity {
+            app_id: Some(frontmost.bundle_id.clone()),
+            pid: Some(pid as u32),
+            window_id: window_id_post_sel,
+            element_hash: element_hash_post_sel,
+            domain: current_domain,
+            document_hash: current_document_hash,
+            selection_range,
+            selection_marker_bytes,
+            selection_hash: selected_text.as_deref().map(fnv1a_hash_str),
+            selection_unverifiable,
+        };
+        if !expected.matches(&current) {
+            return FinalTargetCheck::TargetChanged;
+        }
+        if is_secure_event_input_enabled() {
+            return FinalTargetCheck::Unverifiable;
+        }
+        if !frontmost_app_and_pid().is_some_and(|(app_after, pid_after)| {
+            pid_after == pid && app_after.bundle_id == frontmost.bundle_id
+        }) {
+            return FinalTargetCheck::TargetChanged;
+        }
+        FinalTargetCheck::Ready
     }
 
     pub fn capture_command_context() -> Result<CommandContext, String> {
@@ -1311,15 +2382,35 @@ mod macos {
             return Ok(CommandContext::default());
         };
         let secure = is_secure_event_input_enabled();
+        let sensitive_app = is_sensitive_bundle(&frontmost.bundle_id);
         if secure {
             log::warn!(target: "command", "selection_read_skipped reason=secure_event_input");
+        } else if sensitive_app {
+            log::warn!(
+                target: "command",
+                "selection_read_skipped reason=sensitive_app bundle={}",
+                frontmost.bundle_id
+            );
         }
+        let allow_selection = !secure && !sensitive_app;
 
         let is_browser = crate::backend::native::browser::is_known_browser(&frontmost.bundle_id);
-        // Capture focused identity, selected text, and (for browsers) AX URL
-        // exclusively through Accessibility APIs without touching the clipboard.
-        let (window_id, element_hash, selected_before, ax_url_before) =
-            inspect_ax_for_pid(pid, !secure, is_browser);
+        // Capture focused identity, selection range/text, and (for browsers) AX
+        // URL exclusively through Accessibility APIs without touching clipboard.
+        let snap_before = inspect_ax_for_pid(
+            pid,
+            &frontmost.bundle_id,
+            allow_selection,
+            is_browser,
+            false,
+        );
+        let window_id = snap_before.window_id;
+        let element_hash = snap_before.element_hash;
+        let selection_range = snap_before.selection_range;
+        let selection_marker_bytes = snap_before.selection_marker_bytes;
+        let selected_before = snap_before.selected_text;
+        let selection_unverifiable_before = snap_before.selection_unverifiable;
+        let ax_url_before = snap_before.ax_url;
 
         let (domain, document_hash) = if is_browser {
             let used_applescript = ax_url_before.is_none()
@@ -1335,9 +2426,8 @@ mod macos {
                     .flatten()
             });
 
-            // Re-verify focused app, window, selection, and browser document
-            // URL after reading it so switching tabs (even on the same domain)
-            // can never pair mismatched selection and document.
+            // Re-verify focused app identity FIRST before any second-pass AX
+            // selection read so a focus switch to a password manager never reads it.
             let Some((frontmost_after, pid_after)) = frontmost_app_and_pid() else {
                 log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
                 return Ok(CommandContext {
@@ -1346,10 +2436,26 @@ mod macos {
                     target: TargetIdentity::default(),
                 });
             };
-            let (win_after, _elem_after, selected_after, ax_url_after) =
-                inspect_ax_for_pid(pid_after, !secure, is_browser);
+            if pid_after != pid || frontmost_after.bundle_id != frontmost.bundle_id {
+                log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
+                return Ok(CommandContext {
+                    frontmost: Some(frontmost_after),
+                    selected_text: None,
+                    target: TargetIdentity::default(),
+                });
+            }
+            let allow_selection_after = allow_selection
+                && !is_secure_event_input_enabled()
+                && !is_sensitive_bundle(&frontmost_after.bundle_id);
+            let snap_after = inspect_ax_for_pid(
+                pid_after,
+                &frontmost_after.bundle_id,
+                allow_selection_after,
+                is_browser,
+                false,
+            );
             let url_after = if url_before.is_some() {
-                ax_url_after.or_else(|| {
+                snap_after.ax_url.or_else(|| {
                     used_applescript
                         .then(|| {
                             crate::backend::native::browser::get_frontmost_browser_url(
@@ -1363,10 +2469,12 @@ mod macos {
                 None
             };
 
-            if pid_after != pid
-                || frontmost_after.bundle_id != frontmost.bundle_id
-                || (window_id.is_some() && win_after.is_some() && win_after != window_id)
-                || selected_after != selected_before
+            if snap_after.window_id != window_id
+                || snap_after.element_hash != element_hash
+                || snap_after.selection_range != selection_range
+                || snap_after.selection_marker_bytes != selection_marker_bytes
+                || snap_after.selected_text != selected_before
+                || snap_after.selection_unverifiable != selection_unverifiable_before
                 || (url_before.is_some() && url_after != url_before)
             {
                 log::warn!(target: "command", "command_context_discarded reason=target_changed_during_capture");
@@ -1386,6 +2494,12 @@ mod macos {
             (None, None)
         };
 
+        let selected_text = if allow_selection {
+            selected_before
+        } else {
+            None
+        };
+        let selection_hash = selected_text.as_deref().map(fnv1a_hash_str);
         frontmost.domain = domain.clone();
         let target = TargetIdentity {
             app_id: Some(frontmost.bundle_id.clone()),
@@ -1394,11 +2508,15 @@ mod macos {
             element_hash,
             domain,
             document_hash,
+            selection_range: allow_selection.then_some(selection_range).flatten(),
+            selection_marker_bytes: allow_selection.then_some(selection_marker_bytes).flatten(),
+            selection_hash,
+            selection_unverifiable: !allow_selection || selection_unverifiable_before,
         };
 
         Ok(CommandContext {
             frontmost: Some(frontmost),
-            selected_text: if secure { None } else { selected_before },
+            selected_text,
             target,
         })
     }
@@ -1712,25 +2830,38 @@ mod macos {
         }
     }
 
-    /// Reads the active page URL directly from Accessibility (`AXWebArea.AXURL`),
-    /// working across Chrome, Zen Browser, Firefox, Safari, Arc, Brave, and Edge
-    /// in <2 ms without macOS Automation permission or `osascript`.
+    /// Reads the active top-level tab URL directly from Accessibility by
+    /// walking all the way up from `focused` to `window` and keeping the
+    /// **outermost** `AXWebArea` ancestor's `AXURL`.
+    ///
+    /// Never stops at an inner embedded iframe `AXWebArea`, and never guesses
+    /// an arbitrary first `AXWebArea` child via window BFS (which can hit a
+    /// sidebar, extension, or background tab). When `focused` is confirmed to
+    /// be inside `window` with no `AXWebArea` ancestor (e.g. native browser
+    /// toolbar chrome), falls back only to `window`'s own `AXURL`/`AXDocument`.
     unsafe fn ax_web_area_url(
         focused: Option<&CfRef>,
         window: &CfRef,
         deadline: Instant,
     ) -> Option<String> {
-        use std::collections::VecDeque;
+        let f = focused?;
+        if Instant::now() >= deadline {
+            return None;
+        }
 
-        // 1. Walk up from the focused element (fastest path when focus is in the page).
-        if let Some(f) = focused {
-            if unsafe { ax_copy_string(f.as_ptr(), "AXRole", deadline).as_deref() == Some("AXWebArea") }
-                && let Some(url) = unsafe { ax_copy_url(f.as_ptr(), deadline) }
-            {
-                return Some(url);
+        let mut outermost_web_area_url: Option<String> = None;
+        let mut saw_web_area = false;
+        let mut reached_window = f.equals(window);
+
+        if !reached_window {
+            let f_role = unsafe { ax_copy_string(f.as_ptr(), "AXRole", deadline) }?;
+            if f_role == "AXWebArea" {
+                saw_web_area = true;
+                outermost_web_area_url = unsafe { ax_copy_url(f.as_ptr(), deadline) };
             }
+            const MAX_URL_PARENT_HOPS: usize = 256;
             let mut cursor = unsafe { ax_copy_element(f.as_ptr(), "AXParent", deadline) };
-            for _ in 0..SCREEN_CONTEXT_PARENT_HOPS {
+            for _ in 0..MAX_URL_PARENT_HOPS {
                 if Instant::now() >= deadline {
                     return None;
                 }
@@ -1738,19 +2869,34 @@ mod macos {
                     break;
                 };
                 if node.equals(window) {
+                    reached_window = true;
                     break;
                 }
-                let role = unsafe { ax_copy_string(node.as_ptr(), "AXRole", deadline) };
-                if role.as_deref() == Some("AXWebArea")
-                    && let Some(url) = unsafe { ax_copy_url(node.as_ptr(), deadline) }
-                {
-                    return Some(url);
+                // Fail closed if any ancestor's AXRole cannot be read so an
+                // outer `AXWebArea` can never be skipped in favor of an inner
+                // embedded iframe.
+                let role = unsafe { ax_copy_string(node.as_ptr(), "AXRole", deadline) }?;
+                if role == "AXWebArea" {
+                    saw_web_area = true;
+                    // Always overwrite with the outermost `AXWebArea`'s URL so
+                    // an embedded iframe URL never survives if the top-level
+                    // tab `AXWebArea` fails to expose a valid URL.
+                    outermost_web_area_url = unsafe { ax_copy_url(node.as_ptr(), deadline) };
                 }
                 cursor = unsafe { ax_copy_element(node.as_ptr(), "AXParent", deadline) };
             }
         }
 
-        // 2. Check window's own AXURL / AXDocument if exposed as a web URL.
+        if !reached_window {
+            return None;
+        }
+
+        if saw_web_area {
+            return outermost_web_area_url;
+        }
+
+        // Focused element is inside `window` outside any web area (e.g. native
+        // address bar); check only `window`'s own active document attributes.
         if let Some(url) = unsafe { ax_copy_url(window.as_ptr(), deadline) } {
             return Some(url);
         }
@@ -1758,51 +2904,6 @@ mod macos {
             && crate::backend::browser_domain(&doc).is_some()
         {
             return Some(doc);
-        }
-
-        // 3. Shallow BFS from window (at most 28 nodes, depth <= 6) to locate
-        // the active tab's `AXWebArea` (e.g. when focus is on toolbar/window).
-        let ax_type = unsafe { AXUIElementGetTypeID() };
-        let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
-        if let Some(root) = unsafe { CfRef::retain_borrowed(window.as_ptr()) } {
-            queue.push_back((root, 0));
-        }
-        let mut checked = 0usize;
-        while let Some((node, depth)) = queue.pop_front() {
-            if Instant::now() >= deadline || checked >= 28 {
-                break;
-            }
-            checked += 1;
-            if depth > 0 {
-                let role = unsafe { ax_copy_string(node.as_ptr(), "AXRole", deadline) };
-                if role.as_deref() == Some("AXWebArea")
-                    && let Some(url) = unsafe { ax_copy_url(node.as_ptr(), deadline) }
-                {
-                    return Some(url);
-                }
-            }
-            if depth >= 6 {
-                continue;
-            }
-            let Some(arr) = (unsafe { ax_copy_attr(node.as_ptr(), "AXChildren", deadline) }) else {
-                continue;
-            };
-            if unsafe { CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() } {
-                continue;
-            }
-            let count = unsafe { CFArrayGetCount(arr.as_ptr()) }.min(16);
-            for idx in 0..count {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                let item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), idx) };
-                if !item.is_null()
-                    && unsafe { CFGetTypeID(item) == ax_type }
-                    && let Some(child) = unsafe { CfRef::retain_borrowed(item) }
-                {
-                    queue.push_back((child, depth + 1));
-                }
-            }
         }
         None
     }
@@ -1984,12 +3085,20 @@ mod macos {
             }
         }
 
-        // Scrollable text areas/documents that omit `AXVisibleCharacterRange`
-        // may hold large offscreen buffers in `AXValue`; never read full
-        // `AXValue` without a verifiable visible range.
+        // Editable text fields and scrollable areas/documents that omit
+        // `AXVisibleCharacterRange` may hold offscreen or horizontally scrolled
+        // text in `AXValue`; never read full `AXValue` without a verifiable
+        // visible range.
         if matches!(
             role,
-            Some("AXTextArea" | "AXWebArea" | "AXDocument" | "AXScrollArea")
+            Some(
+                "AXTextArea"
+                    | "AXTextField"
+                    | "AXComboBox"
+                    | "AXWebArea"
+                    | "AXDocument"
+                    | "AXScrollArea"
+            )
         ) {
             return None;
         }
@@ -3196,13 +4305,15 @@ mod macos {
     /// Inserts Command Mode output into the verified target app.
     ///
     /// 1. Validates Accessibility trust, Secure Event Input, and target identity
-    ///    (same app, PID, window, and browser URL when captured).
+    ///    (same app, PID, window, focused element, caret/selection location, and
+    ///    browser document URL for known browsers).
     /// 2. Blocks multiline pastes into known terminal emulators so AI output
     ///    cannot accidentally execute shell lines.
-    /// 3. Inserts via `paste_text` (clipboard snapshot + layout-aware `Cmd+V`
-    ///    + clipboard restore) and falls back to direct Unicode typing (`enigo`)
-    ///    when the clipboard cannot be snapshotted — the exact same insertion
-    ///    pipeline regular dictation uses. We deliberately avoid writing
+    /// 3. Inserts via `paste_text_verified` (clipboard snapshot + single-turn
+    ///    main-thread AX verification + layout-aware `Cmd+V` + clipboard
+    ///    restore), returning `CommandPasteOutcome::Unavailable` so the overlay
+    ///    offers `[COPY]` whenever the target cannot be verified or the
+    ///    clipboard cannot be snapshotted. We deliberately avoid writing
     ///    `AXSelectedText` directly because Electron/Chromium/WebKit rich
     ///    editors (T3 Code, VS Code, Slack, Notion, browsers) report
     ///    `AXSelectedText` as settable and return `kAXErrorSuccess` while
@@ -3210,7 +4321,11 @@ mod macos {
     pub fn paste_command_output(
         text: &str,
         expected_target: &TargetIdentity,
+        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<CommandPasteOutcome, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(CommandPasteOutcome::Cancelled);
+        }
         if text.is_empty() {
             return Ok(CommandPasteOutcome::Pasted);
         }
@@ -3230,25 +4345,57 @@ mod macos {
             log::warn!(target: "command", "command_paste_skipped reason=target_unverifiable");
             return Ok(CommandPasteOutcome::TargetChanged);
         }
+        // Require a verified selection location (`AXSelectedTextRange` or full
+        // `AXSelectedTextMarkerRange` start/end bytes) when replacing selected
+        // text so another identical occurrence in the same field cannot be
+        // overwritten.
+        if !expected_target.has_verified_selection_location() {
+            log::warn!(target: "command", "command_paste_skipped reason=unverifiable_selection_location");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
 
-        let check_browser_url =
-            expected_target.domain.is_some() || expected_target.document_hash.is_some();
-        let current = current_target_identity(check_browser_url);
+        let is_known_browser = expected_target
+            .app_id
+            .as_deref()
+            .is_some_and(crate::backend::native::browser::is_known_browser);
+        if is_known_browser && expected_target.document_hash.is_none() {
+            log::warn!(target: "command", "command_paste_skipped reason=unverifiable_browser_document");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
+
+        let check_browser_url = is_known_browser
+            || expected_target.domain.is_some()
+            || expected_target.document_hash.is_some();
+        let (current, accepts_paste) = current_target_identity_for_paste(check_browser_url);
+        if cancel.load(Ordering::Acquire) {
+            return Ok(CommandPasteOutcome::Cancelled);
+        }
+        if current.selection_unverifiable {
+            log::warn!(target: "command", "command_paste_skipped reason=unverifiable_current_selection");
+            return Ok(CommandPasteOutcome::Unavailable);
+        }
         if !expected_target.matches(&current) {
             log::warn!(
                 target: "command",
-                "command_paste_skipped reason=target_changed expected_app={:?} current_app={:?} expected_win={:?} current_win={:?}",
+                "command_paste_skipped reason=target_changed expected_app={:?} current_app={:?} expected_win={:?} current_win={:?} expected_el={:?} current_el={:?}",
                 expected_target.app_id,
                 current.app_id,
                 expected_target.window_id,
-                current.window_id
+                current.window_id,
+                expected_target.element_hash,
+                current.element_hash
             );
             return Ok(CommandPasteOutcome::TargetChanged);
+        }
+        if accepts_paste != Some(true) {
+            log::warn!(target: "command", "command_paste_skipped reason=target_not_editable");
+            return Ok(CommandPasteOutcome::Unavailable);
         }
 
         let Some(expected_pid) = expected_target.pid.and_then(|p| i32::try_from(p).ok()) else {
             return Ok(CommandPasteOutcome::TargetChanged);
         };
+        let expected_app_id = expected_target.app_id.clone();
 
         if expected_target
             .app_id
@@ -3262,117 +4409,227 @@ mod macos {
 
         if !frontmost_app_and_pid().is_some_and(|(app, pid)| {
             pid == expected_pid
-                && expected_target.app_id.as_deref() == Some(app.bundle_id.as_str())
+                && expected_app_id.as_deref() == Some(app.bundle_id.as_str())
         }) {
             log::warn!(target: "command", "command_paste_skipped reason=frontmost_changed_before_paste");
             return Ok(CommandPasteOutcome::TargetChanged);
         }
 
-        match paste_text(text) {
-            Ok(()) => {
+        let expected_for_main = expected_target.clone();
+        match paste_text_verified(text, Some(cancel), move || {
+            recheck_target_on_main_before_cmd_v(&expected_for_main)
+        }) {
+            Ok(VerifiedPaste::Pasted) => {
                 log::info!(target: "command", "command_paste_ok method=cmd_v");
                 Ok(CommandPasteOutcome::Pasted)
             }
+            Ok(VerifiedPaste::TargetChanged) => {
+                log::warn!(target: "command", "command_paste_skipped reason=target_changed_before_cmd_v");
+                Ok(CommandPasteOutcome::TargetChanged)
+            }
+            Ok(VerifiedPaste::Unverifiable) => {
+                log::warn!(target: "command", "command_paste_skipped reason=final_focus_unverifiable");
+                Ok(CommandPasteOutcome::Unavailable)
+            }
+            Ok(VerifiedPaste::ClipboardChanged) => {
+                log::warn!(target: "command", "command_paste_skipped reason=clipboard_changed_before_cmd_v");
+                Ok(CommandPasteOutcome::Unavailable)
+            }
+            Ok(VerifiedPaste::Cancelled) => {
+                log::info!(target: "command", "command_paste_cancelled");
+                Ok(CommandPasteOutcome::Cancelled)
+            }
             Err(err) => {
                 log::warn!(target: "command", "command_paste_fallback reason=paste_text_failed error={err}");
-                if !frontmost_app_and_pid().is_some_and(|(app, pid)| {
-                    pid == expected_pid
-                        && expected_target.app_id.as_deref() == Some(app.bundle_id.as_str())
-                }) {
-                    log::warn!(target: "command", "command_paste_skipped reason=frontmost_changed_before_enigo");
-                    return Ok(CommandPasteOutcome::TargetChanged);
-                }
-                match super::type_via_enigo(text) {
-                    Ok(()) => {
-                        log::info!(target: "command", "command_paste_ok method=enigo");
-                        Ok(CommandPasteOutcome::Pasted)
-                    }
-                    Err(enigo_err) => {
-                        log::warn!(target: "command", "command_paste_fallback reason=type_via_enigo_failed error={enigo_err}");
-                        Ok(CommandPasteOutcome::Unavailable)
-                    }
-                }
+                Ok(CommandPasteOutcome::Unavailable)
             }
         }
     }
 
+    enum VerifiedPaste {
+        Pasted,
+        TargetChanged,
+        Unverifiable,
+        ClipboardChanged,
+        Cancelled,
+    }
+
     pub fn paste_text(text: &str) -> Result<(), String> {
-        let generation = PASTE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        match paste_text_verified(text, None, || {
+            if is_secure_event_input_enabled() {
+                FinalTargetCheck::Unverifiable
+            } else {
+                FinalTargetCheck::Ready
+            }
+        })? {
+            VerifiedPaste::Pasted => Ok(()),
+            VerifiedPaste::TargetChanged
+            | VerifiedPaste::Unverifiable
+            | VerifiedPaste::ClipboardChanged
+            | VerifiedPaste::Cancelled => {
+                Err("Paste aborted because focus or clipboard changed.".to_string())
+            }
+        }
+    }
 
-        let (expected_change_count, v_keycode, restore_delay) = main_thread::run(|| {
-            let pb = NSPasteboard::generalPasteboard();
-            let current_change_count = pb.changeCount();
+    fn paste_text_verified(
+        text: &str,
+        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        verify_on_main_before_key: impl FnOnce() -> FinalTargetCheck + Send,
+    ) -> Result<VerifiedPaste, String> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(VerifiedPaste::Cancelled);
+        }
 
-            let carried = {
-                let mut pending = PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
-                match pending.take() {
-                    Some((pending_count, saved)) if pending_count == current_change_count => {
-                        Some(saved)
-                    }
-                    _ => None,
+        // Stage the clipboard, run the full final target/focus/selection check,
+        // re-check pasteboard ownership and cancellation, post `Cmd+V`, and
+        // only then advance `PASTE_GENERATION` inside a single `main_thread::run`
+        // callback so no main-queue hop separates verification from key
+        // synthesis and a cancelled queued paste never invalidates an earlier
+        // paste's restore timer.
+        let text_owned = text.to_string();
+        let cancel_main = cancel.cloned();
+        let outcome = main_thread::run(
+            move || -> Result<(VerifiedPaste, Option<(u64, isize, Duration)>), String> {
+                if cancel_main
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return Ok((VerifiedPaste::Cancelled, None));
                 }
-            };
 
-            let saved = match carried {
-                Some(saved) => saved,
-                None => snapshot_pasteboard(&pb).ok_or_else(|| {
-                    "Clipboard holds file promises or large items; copy manually instead."
-                        .to_string()
-                })?,
-            };
-
-            pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-            let ns_text = NSString::from_str(text);
-            let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
-            if !ok {
-                restore_pasteboard(&pb, saved);
-                return Err("Failed to write text to NSPasteboard".to_string());
-            }
-
-            let empty = NSData::new();
-            for marker in [
-                "org.nspasteboard.TransientType",
-                "org.nspasteboard.AutoGeneratedType",
-            ] {
-                let marker_type = NSString::from_str(marker);
-                pb.setData_forType(Some(&empty), &marker_type);
-            }
-
-            let expected_change_count = pb.changeCount();
-            *PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((expected_change_count, saved));
-
-            let v_keycode = resolve_v_keycode_on_main();
-            let frontmost_bundle = NSWorkspace::sharedWorkspace()
-                .frontmostApplication()
-                .and_then(|app| app.bundleIdentifier())
-                .map(|id| id.to_string());
-            let restore_delay = restore_delay_for_bundle(frontmost_bundle.as_deref());
-
-            Ok((expected_change_count, v_keycode, restore_delay))
-        })?;
-
-        if let Err(err) = post_cmd_key(v_keycode) {
-            main_thread::run(move || {
                 let pb = NSPasteboard::generalPasteboard();
-                let to_restore = {
+                let current_change_count = pb.changeCount();
+
+                let carried = {
                     let mut pending = PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
-                    match pending.as_ref() {
-                        Some((count, _))
-                            if *count == expected_change_count
-                                && pb.changeCount() == expected_change_count =>
-                        {
-                            pending.take().map(|(_, saved)| saved)
+                    match pending.take() {
+                        Some((pending_count, saved)) if pending_count == current_change_count => {
+                            Some(saved)
                         }
                         _ => None,
                     }
                 };
-                if let Some(saved) = to_restore {
-                    restore_pasteboard(&pb, saved);
+
+                let saved = match carried {
+                    Some(saved) => saved,
+                    None => snapshot_pasteboard(&pb).ok_or_else(|| {
+                        "Clipboard holds file promises or large items; copy manually instead."
+                            .to_string()
+                    })?,
+                };
+
+                // Capture the exact change count allocated by `prepareForNewContentsWithOptions`
+                // so a concurrent user Copy while writing text/markers is detected
+                // instead of becoming our expected generation.
+                let expected_change_count = pb
+                    .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+                let ns_text = NSString::from_str(&text_owned);
+                let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
+                if !ok {
+                    if pb.changeCount() == expected_change_count {
+                        restore_pasteboard(&pb, saved);
+                    }
+                    return Err("Failed to write text to NSPasteboard".to_string());
                 }
-            });
-            return Err(err);
-        }
+
+                let empty = NSData::new();
+                for marker in [
+                    "org.nspasteboard.TransientType",
+                    "org.nspasteboard.AutoGeneratedType",
+                ] {
+                    let marker_type = NSString::from_str(marker);
+                    pb.setData_forType(Some(&empty), &marker_type);
+                }
+
+                if pb.changeCount() != expected_change_count {
+                    return Ok((VerifiedPaste::ClipboardChanged, None));
+                }
+
+                *PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((expected_change_count, saved));
+
+                let restore_if_ours = |pb: &NSPasteboard| {
+                    let to_restore = {
+                        let mut pending =
+                            PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+                        match pending.as_ref() {
+                            Some((count, _))
+                                if *count == expected_change_count
+                                    && pb.changeCount() == expected_change_count =>
+                            {
+                                pending.take().map(|(_, saved)| saved)
+                            }
+                            Some((count, _)) if *count == expected_change_count => {
+                                pending.take();
+                                None
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(saved) = to_restore {
+                        restore_pasteboard(pb, saved);
+                    }
+                };
+
+                let v_keycode = resolve_v_keycode_on_main();
+                let frontmost_bundle = NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .and_then(|app| app.bundleIdentifier())
+                    .map(|id| id.to_string());
+                let restore_delay = restore_delay_for_bundle(frontmost_bundle.as_deref());
+
+                match verify_on_main_before_key() {
+                    FinalTargetCheck::Ready => {}
+                    FinalTargetCheck::TargetChanged => {
+                        restore_if_ours(&pb);
+                        return Ok((VerifiedPaste::TargetChanged, None));
+                    }
+                    FinalTargetCheck::Unverifiable => {
+                        restore_if_ours(&pb);
+                        return Ok((VerifiedPaste::Unverifiable, None));
+                    }
+                }
+
+                if pb.changeCount() != expected_change_count {
+                    let mut pending = PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending
+                        .as_ref()
+                        .is_some_and(|(count, _)| *count == expected_change_count)
+                    {
+                        pending.take();
+                    }
+                    return Ok((VerifiedPaste::ClipboardChanged, None));
+                }
+                if cancel_main
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    restore_if_ours(&pb);
+                    return Ok((VerifiedPaste::Cancelled, None));
+                }
+
+                // `CGEventPost(CG_HID_EVENT_TAP, ...)` is required for Chromium,
+                // Electron, and AppKit menu equivalents (`CGEventPostToPid` is
+                // silently dropped by multi-process browsers), so we run the full
+                // AX focus/selection/editability verification immediately above
+                // inside the same main-thread turn.
+                if let Err(err) = post_cmd_key(v_keycode) {
+                    restore_if_ours(&pb);
+                    return Err(err);
+                }
+                let generation = PASTE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok((
+                    VerifiedPaste::Pasted,
+                    Some((generation, expected_change_count, restore_delay)),
+                ))
+            },
+        )?;
+
+        let (verified, restore_info) = outcome;
+        let Some((generation, expected_change_count, restore_delay)) = restore_info else {
+            return Ok(verified);
+        };
 
         let _ = std::thread::Builder::new()
             .name("clipboard-restore".into())
@@ -3405,6 +4662,6 @@ mod macos {
                 });
             });
 
-        Ok(())
+        Ok(VerifiedPaste::Pasted)
     }
 }

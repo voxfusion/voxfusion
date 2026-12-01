@@ -455,8 +455,9 @@ pub fn resolve_command_provider<'a>(
     )
 }
 
-/// Stable OS-level identity of the window and UI element that had focus when a
-/// Command Mode instruction began, used to revalidate before inserting output.
+/// Stable OS-level identity of the window, UI element, and selection that had
+/// focus when a Command Mode instruction began, used to revalidate before
+/// inserting output.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetIdentity {
@@ -472,6 +473,14 @@ pub struct TargetIdentity {
     pub domain: Option<String>,
     #[serde(default)]
     pub document_hash: Option<u64>,
+    #[serde(default)]
+    pub selection_range: Option<(u64, u64)>,
+    #[serde(default)]
+    pub selection_marker_bytes: Option<(Vec<u8>, Vec<u8>)>,
+    #[serde(default)]
+    pub selection_hash: Option<u64>,
+    #[serde(default)]
+    pub selection_unverifiable: bool,
 }
 
 impl TargetIdentity {
@@ -481,29 +490,48 @@ impl TargetIdentity {
         self.pid.is_some() && self.app_id.is_some()
     }
 
+    /// Returns true when the caret or selection has an exact, verifiable
+    /// document-relative range or marker-byte identity.
+    pub fn has_verified_selection_location(&self) -> bool {
+        if self.selection_unverifiable {
+            return false;
+        }
+        self.selection_range.is_some() || self.selection_marker_bytes.is_some()
+    }
+
     /// Returns true when both targets are verifiable and still point to the
-    /// same app and process, plus the same window, browser domain, and document
-    /// URL whenever those fields were captured on both sides.
+    /// same app, process, window, focused UI element, browser domain/document,
+    /// and selection snapshot. Any captured identity component that changed or
+    /// can no longer be identified fails verification.
     pub fn matches(&self, current: &TargetIdentity) -> bool {
         if !self.is_verifiable() || !current.is_verifiable() {
+            return false;
+        }
+        if self.selection_unverifiable || current.selection_unverifiable {
             return false;
         }
         if self.pid != current.pid || self.app_id != current.app_id {
             return false;
         }
-        if let (Some(expected_win), Some(current_win)) = (self.window_id, current.window_id)
-            && expected_win != current_win
-        {
+        if self.window_id != current.window_id {
             return false;
         }
-        if let (Some(expected_domain), Some(current_domain)) = (&self.domain, &current.domain)
-            && expected_domain != current_domain
-        {
+        if self.element_hash != current.element_hash {
             return false;
         }
-        if let (Some(expected_doc), Some(current_doc)) = (self.document_hash, current.document_hash)
-            && expected_doc != current_doc
-        {
+        if self.domain.is_some() && self.domain != current.domain {
+            return false;
+        }
+        if self.document_hash.is_some() && self.document_hash != current.document_hash {
+            return false;
+        }
+        if self.selection_range != current.selection_range {
+            return false;
+        }
+        if self.selection_marker_bytes != current.selection_marker_bytes {
+            return false;
+        }
+        if self.selection_hash != current.selection_hash {
             return false;
         }
         true
@@ -517,6 +545,7 @@ pub enum CommandPasteOutcome {
     Pasted,
     TargetChanged,
     Unavailable,
+    Cancelled,
 }
 
 /// Atomic snapshot of the focused app, target identity, and selected text
@@ -862,6 +891,13 @@ pub trait Backend: Send + Sync + 'static {
     // ---- command mode ----
     /// Discovers installed and authenticated AI CLIs (`claude`, `codex`, `agy`).
     fn list_command_providers(&self) -> CommandResult<Vec<CommandProviderInfo>>;
+    /// Pre-warms the Command Mode CLI readiness/policy probe in the background
+    /// while the user is speaking so stop-to-paste latency does not pay cold
+    /// probe overhead.
+    fn warm_command_provider(&self, _provider_id: Option<String>) {}
+    /// Terminates any in-flight Command Mode CLI execution requested by the
+    /// user (e.g. pressing Escape while processing).
+    fn cancel_command(&self) {}
     /// Atomically captures the frontmost application, its target identity, and
     /// any currently selected text via Accessibility / UI Automation (never
     /// touching the clipboard).
@@ -883,6 +919,7 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         text: &str,
         expected_target: &TargetIdentity,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> CommandResult<CommandPasteOutcome>;
     /// Executes a spoken or typed Command Mode instruction via a local AI CLI.
     #[allow(clippy::too_many_arguments)]
@@ -895,6 +932,7 @@ pub trait Backend: Send + Sync + 'static {
         screen_context: Option<String>,
         app_name: Option<String>,
         domain: Option<String>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> CommandResult<CommandExecutionResult>;
 }
 

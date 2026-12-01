@@ -188,6 +188,7 @@ impl Overlay {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let base = div()
             .id(id)
+            .cursor_pointer()
             .size(px(error_pill::BUTTON_SIZE))
             .flex_none()
             .flex()
@@ -341,6 +342,7 @@ impl Overlay {
         let error = self.controller.read(cx).error()?;
         let message = error.message.clone();
         let has_copy = error.copy_text.is_some();
+        let is_command = error.is_command || has_copy;
         let action_label = if has_copy {
             Some(t_upper(cx, "voiceControl.copyResult"))
         } else if error.retry.is_some() {
@@ -365,12 +367,16 @@ impl Overlay {
         let action_button = action_label.zip(retry_width).map(|(label, width)| {
             div()
                 .id(if has_copy { "copy-result" } else { "retry" })
+                .cursor_pointer()
                 .transition_colors()
                 .flex_none()
                 .w(px(width))
                 .px(px(error_pill::RETRY_PADDING))
+                .py(px(1.))
                 .border_1()
                 .border_color(p.ac)
+                .text_color(p.ac_text)
+                .when(is_command, |button| button.rounded(px(2.)))
                 .hover(|button| button.bg(p.ac).text_color(p.ac_on))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if has_copy {
@@ -385,7 +391,7 @@ impl Overlay {
         });
 
         let dismiss =
-            Self::quiet_button("dismiss", false, cx).on_click(cx.listener(|this, _, _, cx| {
+            Self::quiet_button("dismiss", is_command, cx).on_click(cx.listener(|this, _, _, cx| {
                 this.controller
                     .update(cx, |controller, cx| controller.dismiss_error(cx));
             }));
@@ -398,8 +404,12 @@ impl Overlay {
             .gap(px(error_pill::GAP))
             .font_mono()
             .type_px(ERROR_FONT_SIZE)
-            .text_color(p.ac)
-            .child(icon("alert-circle").size(px(error_pill::ICON_SIZE)))
+            .text_color(if has_copy { p.txt_primary } else { p.ac_text })
+            .child(
+                icon(if has_copy { "copy" } else { "alert-circle" })
+                    .size(px(error_pill::ICON_SIZE))
+                    .text_color(p.ac_text),
+            )
             .child(
                 div()
                     .flex_none()
@@ -462,7 +472,7 @@ impl Render for Overlay {
             return root;
         }
 
-        let cancel = pill.buttons.then(|| {
+        let cancel = (pill.buttons || (pill.command && pill.spinner)).then(|| {
             Self::quiet_button("cancel", pill.command, cx)
                 .self_center()
                 .map(|button| if pill.command { button.mr_1p5() } else { button.mr_1() })
@@ -493,7 +503,13 @@ impl Render for Overlay {
         };
 
         let pad_x = if pill.command {
-            if pill.narrow { 8. } else { 13. }
+            if pill.error {
+                error_pill::PADDING + error_pill::BORDER
+            } else if pill.narrow {
+                8.
+            } else {
+                13.
+            }
         } else if pill.narrow {
             error_pill::PADDING
         } else {
