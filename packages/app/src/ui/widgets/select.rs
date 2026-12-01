@@ -2,8 +2,9 @@
 
 use gpui_kit::{
     App, ClickEvent, Context, Div, ElementId, FocusHandle, InteractiveElement as _, KeyDownEvent,
-    MouseButton, ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, deferred, div, prelude::*, px,
+    MouseButton, ParentElement as _, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, deferred, div, prelude::*,
+    px,
 };
 use std::rc::Rc;
 
@@ -136,7 +137,7 @@ pub fn select(
     on_change: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
-) -> Div {
+) -> Stateful<Div> {
     let p = palette(cx);
     select_with_style(id, value, options, p.surface, false, on_change, window, cx)
 }
@@ -150,7 +151,7 @@ pub fn select_inset(
     on_change: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
-) -> Div {
+) -> Stateful<Div> {
     let p = palette(cx);
     select_with_style(id, value, options, p.base, true, on_change, window, cx)
 }
@@ -165,9 +166,10 @@ fn select_with_style(
     on_change: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
-) -> Div {
+) -> Stateful<Div> {
     let p = palette(cx);
-    let state = window.use_keyed_state(id, cx, SelectState::new);
+    let id: ElementId = id.into();
+    let state = window.use_keyed_state(id.clone(), cx, SelectState::new);
     let (open, focused, highlighted_value, scroll_handle, focus_handle) = {
         let s = state.read(cx);
         (
@@ -493,7 +495,11 @@ fn select_with_style(
         .with_priority(1)
     });
 
+    // Scope every child element ID (`button`, `chevron`, `menu`, `option`) and
+    // color-transition channel under this select's own `id` so multiple
+    // dropdowns on the same page never collide in GPUI's element state map.
     div()
+        .id(id)
         .relative()
         .font_mono()
         .type_sm()
