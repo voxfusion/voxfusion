@@ -3,12 +3,11 @@
 //! dynamically from each CLI's native protocol.
 
 use gpui_kit::{
-    Animation, AnimationExt as _, App, Context, Div, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, div, ease_in_out, prelude::*, px,
+    App, Context, Div, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::*, px,
 };
 use std::collections::HashMap;
-use std::time::Duration;
 
 use crate::analytics;
 use crate::backend::{
@@ -22,10 +21,9 @@ use crate::ui::text::{TypeScale as _, text};
 use crate::ui::theme::palette;
 use crate::ui::widgets::focus::{focus_ring, focus_visible, keyed_focus_handle};
 use crate::ui::widgets::select::{SelectOption, select};
-use crate::ui::widgets::{animations_frozen, icon, spinning};
+use crate::ui::widgets::toggle::toggle_option;
+use crate::ui::widgets::{icon, spinning};
 use crate::ui::{t, t_upper, upper};
-
-const REFRESH_ANIMATION: Duration = Duration::from_millis(600);
 
 pub struct CommandPage {
     providers: Vec<CommandProviderInfo>,
@@ -33,8 +31,6 @@ pub struct CommandPage {
     loading_providers: bool,
     probing_providers: bool,
     providers_generation: u64,
-    refreshing: bool,
-    refresh_timer: Option<Task<()>>,
     providers_error: Option<SharedString>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -62,8 +58,6 @@ impl CommandPage {
             loading_providers: true,
             probing_providers: false,
             providers_generation: 0,
-            refreshing: false,
-            refresh_timer: None,
             providers_error: None,
             focus_handle,
             _subscriptions: subscriptions,
@@ -152,29 +146,6 @@ impl CommandPage {
             .ok();
         })
         .detach();
-    }
-
-    fn refresh_providers(&mut self, cx: &mut Context<Self>) {
-        if self.probing_providers || self.refreshing {
-            return;
-        }
-        self.refreshing = true;
-        self.fetch_providers(cx);
-        cx.notify();
-
-        if animations_frozen() {
-            self.refreshing = false;
-            return;
-        }
-
-        self.refresh_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(REFRESH_ANIMATION).await;
-            this.update(cx, |this, cx| {
-                this.refreshing = false;
-                cx.notify();
-            })
-            .ok();
-        }));
     }
 
     /// Resolves which provider will handle the next command using the exact
@@ -449,17 +420,6 @@ impl CommandPage {
                                     .text_color(p.txt_primary)
                                     .child(text(provider.name.clone())),
                             )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .bg(p.base)
-                                    .border_1()
-                                    .border_color(p.border_strong)
-                                    .type_px(10.)
-                                    .text_color(p.txt_secondary)
-                                    .child(text(provider.command.clone())),
-                            )
                             .child(status_badge),
                     )
                     .children(right_action),
@@ -476,20 +436,6 @@ impl CommandPage {
 
     fn render_providers_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let refreshing = self.refreshing || self.probing_providers;
-        let refresh_icon = icon("refresh-cw").size_4();
-        let refresh_icon = if refreshing {
-            let frozen = animations_frozen();
-            refresh_icon
-                .with_animation(
-                    "refresh-command-clis",
-                    Animation::new(REFRESH_ANIMATION).with_easing(ease_in_out),
-                    move |icon, turn| if frozen { icon } else { icon.rotate(turn) },
-                )
-                .into_any_element()
-        } else {
-            refresh_icon.into_any_element()
-        };
 
         let pinned_id = SettingsStore::get(cx).command_provider.clone();
         let is_auto = pinned_id.is_none();
@@ -501,77 +447,7 @@ impl CommandPage {
             .iter()
             .any(|provider| provider.status == CommandCliStatus::Ready);
 
-        let auto_button = div()
-            .id("use-cli-auto")
-            .transition_colors()
-            .px_2()
-            .py_1()
-            .border_1()
-            .type_px(10.)
-            .map(|button| {
-                if is_auto {
-                    button
-                        .border_color(p.ac)
-                        .bg(p.ac_bg)
-                        .text_color(p.ac)
-                } else {
-                    button
-                        .border_color(p.border_strong)
-                        .bg(p.base)
-                        .text_color(p.txt_secondary)
-                        .hover(|b| b.border_color(p.ac).text_color(p.ac))
-                        .on_click(cx.listener(|this, _, _, cx| this.select_provider(None, cx)))
-                }
-            })
-            .child(text(format!("[{}]", t_upper(cx, "command.autoMode"))).tracking_wider());
-
-        let mut section = div().flex().flex_col().gap_3().child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .type_xs()
-                                .text_color(p.txt_secondary)
-                                .child(text("REGISTERED_CLIS").tracking_wider()),
-                        )
-                        .child(
-                            div()
-                                .type_xs()
-                                .text_color(p.txt_hint)
-                                .child(text(t(cx, "command.providersDescription"))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(auto_button)
-                        .child(
-                            div()
-                                .id("refresh-clis")
-                                .transition_colors()
-                                .p_1p5()
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.base)
-                                .text_color(p.txt_secondary)
-                                .hover(|b| b.border_color(p.ac).text_color(p.ac))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_providers(cx);
-                                }))
-                                .child(refresh_icon),
-                        ),
-                ),
-        );
+        let mut section = div().flex().flex_col().gap_3();
 
         if self.loading_providers {
             return section.child(
@@ -1027,13 +903,6 @@ impl CommandPage {
                 })
                 .collect();
 
-            let active_tier_description = active_speed.and_then(|cur| {
-                selected_model
-                    .speed_tiers
-                    .iter()
-                    .find(|t| t.disabled_reason.is_none() && t.id.eq_ignore_ascii_case(cur))
-                    .and_then(|t| t.description.clone())
-            });
             let mut disabled_tier_notes: Vec<String> = selected_model
                 .speed_tiers
                 .iter()
@@ -1067,12 +936,6 @@ impl CommandPage {
                             .child(standard_pill)
                             .children(tier_pills),
                     )
-                    .children(active_tier_description.map(|desc| {
-                        div()
-                            .type_xs()
-                            .text_color(p.txt_hint)
-                            .child(text(desc))
-                    }))
                     .children(disabled_tier_notes.into_iter().map(|note| {
                         div()
                             .type_xs()
@@ -1083,6 +946,31 @@ impl CommandPage {
         }
 
         Some(div().flex().flex_col().gap_3().child(header).child(card))
+    }
+
+    fn render_screen_context_card(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let enabled = SettingsStore::get(cx).command_screen_context;
+        let label = t(cx, "command.screenContext").to_string();
+        let description = t(cx, "command.screenContextDescription");
+
+        div()
+            .p_4()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(toggle_option(
+                "command-screen-context",
+                &label,
+                description,
+                enabled,
+                |next, _, cx| {
+                    SettingsStore::update(cx, |settings| {
+                        settings.command_screen_context = next;
+                    });
+                },
+                cx,
+            ))
     }
 }
 
@@ -1126,7 +1014,8 @@ impl Render for CommandPage {
                             ),
                     )
                     .child(self.render_providers_section(window, cx))
-                    .children(self.render_execution_config_section(window, cx)),
+                    .children(self.render_execution_config_section(window, cx))
+                    .child(self.render_screen_context_card(cx)),
             )
     }
 }

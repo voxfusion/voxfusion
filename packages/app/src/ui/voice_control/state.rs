@@ -90,6 +90,7 @@ pub struct Retry {
     pub target_identity: TargetIdentity,
     pub is_command: bool,
     pub selected_text: Option<String>,
+    pub screen_context: Option<String>,
     /// Shared with the settings observer so opting out at any point (including
     /// while preparing or displaying the retry prompt) disables saving.
     pub retention: HistoryRetention,

@@ -442,6 +442,14 @@ impl Backend for NativeBackend {
         text::capture_command_context()
     }
 
+    fn capture_command_screen_context(
+        &self,
+        expected_target: &TargetIdentity,
+        selected_text: Option<&str>,
+    ) -> CommandResult<Option<String>> {
+        text::capture_command_screen_context(expected_target, selected_text)
+    }
+
     fn paste_command_output(
         &self,
         text: &str,
@@ -456,6 +464,7 @@ impl Backend for NativeBackend {
         provider_configs: std::collections::BTreeMap<String, crate::backend::CommandProviderConfig>,
         instruction: String,
         selected_text: Option<String>,
+        screen_context: Option<String>,
         app_name: Option<String>,
         domain: Option<String>,
     ) -> CommandResult<CommandExecutionResult> {
@@ -464,6 +473,7 @@ impl Backend for NativeBackend {
             &provider_configs,
             &instruction,
             selected_text.as_deref(),
+            screen_context.as_deref(),
             app_name.as_deref(),
             domain.as_deref(),
             Some(&self.events),

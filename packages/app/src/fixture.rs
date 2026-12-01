@@ -75,6 +75,8 @@ pub struct FixtureData {
     #[serde(default)]
     pub selected_text: Option<String>,
     #[serde(default)]
+    pub screen_context: Option<String>,
+    #[serde(default)]
     pub command_output: Option<String>,
     #[serde(default)]
     pub update: Option<UpdateInfo>,
@@ -841,6 +843,15 @@ impl Backend for FixtureBackend {
         }))
     }
 
+    fn capture_command_screen_context(
+        &self,
+        _expected_target: &TargetIdentity,
+        _selected_text: Option<&str>,
+    ) -> CommandResult<Option<String>> {
+        self.gate("capture_command_screen_context")?;
+        Ok(self.with(|data| data.screen_context.clone()))
+    }
+
     fn paste_command_output(
         &self,
         _text: &str,
@@ -867,6 +878,7 @@ impl Backend for FixtureBackend {
         _provider_configs: std::collections::BTreeMap<String, crate::backend::CommandProviderConfig>,
         instruction: String,
         selected_text: Option<String>,
+        _screen_context: Option<String>,
         _app_name: Option<String>,
         _domain: Option<String>,
     ) -> CommandResult<CommandExecutionResult> {

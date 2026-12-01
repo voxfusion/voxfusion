@@ -28,8 +28,8 @@ use super::state::{
 
 pub const WINDOW_WIDTH_COMPACT: f32 = 100.;
 const WINDOW_WIDTH_HANDS_FREE: f32 = 140.;
-const WINDOW_WIDTH_COMMAND_COMPACT: f32 = 168.;
-const WINDOW_WIDTH_COMMAND_HANDS_FREE: f32 = 192.;
+const WINDOW_WIDTH_COMMAND_COMPACT: f32 = 110.;
+const WINDOW_WIDTH_COMMAND_HANDS_FREE: f32 = 140.;
 const WINDOW_WIDTH_ERROR: f32 = 260.;
 
 /// The key code of Escape, which has its own shortcut while recording.
@@ -143,6 +143,9 @@ pub struct VoiceController {
     loading_generation: u64,
     /// In-flight browser tab domain lookup started in parallel with recording.
     pending_domain: Option<Task<backend::CommandResult<Option<String>>>>,
+    /// In-flight Accessibility screen context capture started in parallel with
+    /// Command Mode recording so opening the microphone is never delayed.
+    pending_screen_context: Option<Task<backend::CommandResult<Option<String>>>>,
     /// Whether saving transcription history has stayed enabled since the
     /// running recording started. Once turned off, stays false until the next
     /// recording starts.
@@ -215,6 +218,7 @@ impl VoiceController {
             selected_text: None,
             loading_generation: 0,
             pending_domain: None,
+            pending_screen_context: None,
             recording_save_history: true,
             active_transcriptions: Vec::new(),
             lifecycle: Arc::new(Mutex::new(())),
@@ -654,6 +658,7 @@ impl VoiceController {
         self.target_identity = TargetIdentity::default();
         self.selected_text = None;
         self.pending_domain = None;
+        self.pending_screen_context = None;
         let lifecycle = self.lifecycle.clone();
         let pending = self.pending.clone();
         // Pre-warm the active model (and the cleanup model when enabled) in
@@ -698,6 +703,7 @@ impl VoiceController {
                     this.target_identity = TargetIdentity::default();
                     this.selected_text = None;
                     this.pending_domain = None;
+                    this.pending_screen_context = None;
                     if this.dictation.recording.is_none() && this.dictation.error.is_none() {
                         this.set_escape(false, cx);
                     }
@@ -712,7 +718,18 @@ impl VoiceController {
                 this.target = Target::of(captured.frontmost);
                 this.target_identity = captured.target;
                 this.selected_text = captured.selected_text;
-                if mode != RecordingMode::Command
+                if mode == RecordingMode::Command
+                    && SettingsStore::get(cx).command_screen_context
+                {
+                    let expected_target = this.target_identity.clone();
+                    let selected_for_ctx = this.selected_text.clone();
+                    this.pending_screen_context = Some(backend::call(cx, move |backend| {
+                        backend.capture_command_screen_context(
+                            &expected_target,
+                            selected_for_ctx.as_deref(),
+                        )
+                    }));
+                } else if mode != RecordingMode::Command
                     && this.target.domain.is_none()
                     && let Some(bundle_id) = this.target.bundle_id.clone()
                 {
@@ -779,6 +796,7 @@ impl VoiceController {
                         this.target_identity = TargetIdentity::default();
                         this.selected_text = None;
                         this.pending_domain = None;
+                        this.pending_screen_context = None;
                         if this.dictation.recording.is_none() && this.dictation.error.is_none() {
                             this.set_escape(false, cx);
                         }
@@ -821,6 +839,7 @@ impl VoiceController {
                     this.target_identity = TargetIdentity::default();
                     this.selected_text = None;
                     this.pending_domain = None;
+                    this.pending_screen_context = None;
                     if this.dictation.recording.is_none() && this.dictation.error.is_none() {
                         this.set_escape(false, cx);
                     }
@@ -937,6 +956,7 @@ impl VoiceController {
                 self.target_identity = TargetIdentity::default();
                 self.selected_text = None;
                 self.pending_domain = None;
+                self.pending_screen_context = None;
             }
             StartPhase::OpeningMic => {
                 // Once `backend.start_recording` is in flight, keep `starting`
@@ -950,6 +970,7 @@ impl VoiceController {
                 self.target_identity = TargetIdentity::default();
                 self.selected_text = None;
                 self.pending_domain = None;
+                self.pending_screen_context = None;
             }
             StartPhase::CancellingMic => return,
         }
@@ -1035,25 +1056,32 @@ impl VoiceController {
             match stop.await {
                 Ok(audio_path) => {
                     let stop_ms = stopped_at.elapsed().as_millis() as u64;
-                    let Ok((target, target_identity, selected_text, pending_domain, retention, generation)) =
-                        this.update(cx, |this, cx| {
-                            this.loading_generation = this.loading_generation.wrapping_add(1);
-                            this.dictation.loading = true;
-                            this.dictation.loading_command = is_command;
-                            cx.notify();
-                            let save_history = this.recording_save_history
-                                && SettingsStore::get(cx).save_transcription_history;
-                            let retention = this.register_transcription(save_history);
-                            (
-                                std::mem::take(&mut this.target),
-                                std::mem::take(&mut this.target_identity),
-                                this.selected_text.take(),
-                                this.pending_domain.take(),
-                                retention,
-                                this.loading_generation,
-                            )
-                        })
-                    else {
+                    let Ok((
+                        target,
+                        target_identity,
+                        selected_text,
+                        pending_domain,
+                        pending_screen_context,
+                        retention,
+                        generation,
+                    )) = this.update(cx, |this, cx| {
+                        this.loading_generation = this.loading_generation.wrapping_add(1);
+                        this.dictation.loading = true;
+                        this.dictation.loading_command = is_command;
+                        cx.notify();
+                        let save_history = this.recording_save_history
+                            && SettingsStore::get(cx).save_transcription_history;
+                        let retention = this.register_transcription(save_history);
+                        (
+                            std::mem::take(&mut this.target),
+                            std::mem::take(&mut this.target_identity),
+                            this.selected_text.take(),
+                            this.pending_domain.take(),
+                            this.pending_screen_context.take(),
+                            retention,
+                            this.loading_generation,
+                        )
+                    }) else {
                         Self::discard_pending(cx, audio_path, &lifecycle, &pending).await;
                         return Ok(());
                     };
@@ -1065,7 +1093,9 @@ impl VoiceController {
                         target_identity,
                         is_command,
                         selected_text,
+                        None,
                         pending_domain,
+                        pending_screen_context,
                         retention,
                         stopped_at,
                         stop_ms,
@@ -1139,6 +1169,7 @@ impl VoiceController {
         self.target_identity = TargetIdentity::default();
         self.selected_text = None;
         self.pending_domain = None;
+        self.pending_screen_context = None;
         self.set_escape(false, cx);
         self.window.width = WINDOW_WIDTH_COMPACT;
 
@@ -1226,6 +1257,7 @@ impl VoiceController {
         self.target_identity = TargetIdentity::default();
         self.selected_text = None;
         self.pending_domain = None;
+        self.pending_screen_context = None;
         self.dictation.starting = false;
         self.active_start = None;
         self.dictation.stopping = false;
@@ -1286,6 +1318,24 @@ impl VoiceController {
     /// that focus stayed on the original target before pasting (or offers a
     /// `[COPY]` pill when focus moved or the target cannot safely accept paste),
     /// and persists history while `retention` remains allowed.
+    async fn await_bounded_screen_context(
+        task: Option<Task<backend::CommandResult<Option<String>>>>,
+        timeout: Duration,
+        cx: &AsyncApp,
+    ) -> Option<String> {
+        let task = task?;
+        let timer = cx.background_executor().timer(timeout);
+        let task = std::pin::pin!(task);
+        let timer = std::pin::pin!(timer);
+        match futures_util::future::select(task, timer).await {
+            futures_util::future::Either::Left((result, _)) => result.ok().flatten(),
+            futures_util::future::Either::Right(_) => {
+                log::warn!(target: "command", "screen_context_wait_timed_out");
+                None
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn transcribe_and_type(
         this: &WeakEntity<Self>,
@@ -1295,7 +1345,9 @@ impl VoiceController {
         mut target_identity: TargetIdentity,
         is_command: bool,
         selected_text: Option<String>,
+        screen_context: Option<String>,
         pending_domain: Option<Task<backend::CommandResult<Option<String>>>>,
+        pending_screen_context: Option<Task<backend::CommandResult<Option<String>>>>,
         retention: HistoryRetention,
         stopped_at: Instant,
         stop_ms: u64,
@@ -1318,6 +1370,8 @@ impl VoiceController {
         } else {
             cx.update(|cx| SettingsStore::get(cx).default_style.clone())
         };
+        // Start transcription immediately without blocking on optional
+        // Accessibility screen-context capture.
         let transcription = cx.update(|cx| {
             let (audio_path, target, style) = (audio_path.clone(), target.clone(), style.clone());
             let pending = pending.clone();
@@ -1346,16 +1400,33 @@ impl VoiceController {
             Err(error) => {
                 log::error!(target: "voice", "transcription_failed error={error}");
                 let unsupported_cpu = error == crate::backend::native::UNSUPPORTED_CPU_ERROR;
-                let keep_for_retry = !unsupported_cpu
-                    && retention.allowed()
-                    && cx.update(|cx| SettingsStore::get(cx).save_transcription_history);
+                let (save_history, screen_context_enabled) = cx.update(|cx| {
+                    let s = SettingsStore::get(cx);
+                    (s.save_transcription_history, s.command_screen_context)
+                });
+                let keep_for_retry = !unsupported_cpu && retention.allowed() && save_history;
                 let retry = if keep_for_retry {
+                    let retry_screen_context = if is_command && screen_context_enabled {
+                        if screen_context.is_some() {
+                            screen_context
+                        } else {
+                            Self::await_bounded_screen_context(
+                                pending_screen_context,
+                                Duration::from_millis(50),
+                                cx,
+                            )
+                            .await
+                        }
+                    } else {
+                        None
+                    };
                     Some(Retry {
                         audio_path,
                         target,
                         target_identity,
                         is_command,
                         selected_text,
+                        screen_context: retry_screen_context,
                         retention,
                     })
                 } else {
@@ -1397,12 +1468,32 @@ impl VoiceController {
         }
 
         if is_command {
-            let (provider_id, provider_configs) = cx.update(|cx| {
-                let s = SettingsStore::get(cx);
-                (s.command_provider.clone(), s.command_provider_configs.clone())
-            });
+            let screen_context_enabled_before_wait =
+                cx.update(|cx| SettingsStore::get(cx).command_screen_context);
+            let screen_context = if !screen_context_enabled_before_wait {
+                None
+            } else if screen_context.is_some() {
+                screen_context
+            } else {
+                Self::await_bounded_screen_context(
+                    pending_screen_context,
+                    Duration::from_millis(250),
+                    cx,
+                )
+                .await
+            };
             let instruction = result.text.clone();
             let command_run = cx.update(|cx| {
+                let s = SettingsStore::get(cx);
+                let provider_id = s.command_provider.clone();
+                let provider_configs = s.command_provider_configs.clone();
+                // Recheck the live toggle synchronously at dispatch so turning
+                // Screen Context off during the bounded capture wait never
+                // sends captured screen text.
+                let live_screen_context = s
+                    .command_screen_context
+                    .then(|| screen_context.clone())
+                    .flatten();
                 let selected_text = selected_text.clone();
                 let app_name = target.app_name.clone();
                 let domain = target.domain.clone();
@@ -1412,6 +1503,7 @@ impl VoiceController {
                         provider_configs,
                         instruction,
                         selected_text,
+                        live_screen_context,
                         app_name,
                         domain,
                     )
@@ -1427,8 +1519,11 @@ impl VoiceController {
                 Err(_) => {
                     // Structured error code & provider were already logged inside
                     // `command_cli::run_command`; never echo raw CLI error lines here.
-                    let keep_for_retry = retention.allowed()
-                        && cx.update(|cx| SettingsStore::get(cx).save_transcription_history);
+                    let (save_history, retry_context_enabled) = cx.update(|cx| {
+                        let s = SettingsStore::get(cx);
+                        (s.save_transcription_history, s.command_screen_context)
+                    });
+                    let keep_for_retry = retention.allowed() && save_history;
                     let retry = if keep_for_retry {
                         Some(Retry {
                             audio_path,
@@ -1436,6 +1531,7 @@ impl VoiceController {
                             target_identity,
                             is_command,
                             selected_text,
+                            screen_context: retry_context_enabled.then_some(screen_context).flatten(),
                             retention,
                         })
                     } else {
@@ -1682,6 +1778,8 @@ impl VoiceController {
                 retry.target_identity,
                 retry.is_command,
                 retry.selected_text,
+                retry.screen_context,
+                None,
                 None,
                 retention,
                 retry_started,

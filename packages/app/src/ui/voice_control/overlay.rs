@@ -2,11 +2,11 @@
 //! dictation in progress. It never takes focus from the app dictated into.
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context, Entity, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Result,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextRun, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
-    px, size,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BorderStyle, Bounds,
+    ContentMask, Context, Corners, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, Result, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TextRun, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, canvas, div, outline, point, prelude::*, px, size,
 };
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use crate::ui::text::{TRACKING_WIDER, TypeScale as _, text};
 use crate::ui::theme::{self, mono_font, mono_font_fallbacks, palette};
 use crate::ui::widgets::{animations_frozen, icon};
 
-use super::bars::{HEIGHT_TRANSITION, NUM_BARS, bars};
+use super::bars::{HEIGHT_TRANSITION, NUM_BARS, bars, dot_matrix_bars};
 use super::controller::{VoiceController, WINDOW_WIDTH_COMPACT, WindowRequest};
 use super::error_pill::{self, ErrorPillLayout, error_pill_layout};
 use super::position::{WINDOW_HEIGHT, overlay_frame};
@@ -181,35 +181,46 @@ impl Overlay {
         }
     }
 
-    fn round_button(
+    fn action_button(
         id: &'static str,
         icon_name: &'static str,
+        command: bool,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        div()
+        let base = div()
             .id(id)
             .size(px(error_pill::BUTTON_SIZE))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
-            .child(icon(icon_name).size(px(10.)))
+            .child(icon(icon_name).size(px(10.)));
+
+        if command {
+            base.rounded(px(3.))
+        } else {
+            base.rounded_full()
+        }
     }
 
     /// A button in the neutral colors: it cancels or dismisses.
-    fn quiet_button(id: &'static str, cx: &App) -> Faded {
+    fn quiet_button(id: &'static str, command: bool, cx: &App) -> Faded {
         let p = palette(cx);
 
-        Self::round_button(id, "x")
+        Self::action_button(id, "x", command)
             .transition_colors()
             .bg(p.elevated)
             .text_color(p.txt_secondary)
             .hover(|button| button.bg(p.hover).text_color(p.txt_primary))
     }
 
-    fn render_bars(&self, color: Hsla) -> AnyElement {
+    fn render_bars(&self, color: Hsla, command: bool) -> AnyElement {
         if animations_frozen() {
-            return bars(self.bars.target(), color).into_any_element();
+            let values = self.bars.target();
+            return if command {
+                dot_matrix_bars(values, color).into_any_element()
+            } else {
+                bars(values, color).into_any_element()
+            };
         }
 
         let transition = self.bars.clone();
@@ -218,9 +229,82 @@ impl Overlay {
             .with_animation(
                 ("voice-bars", transition.run()),
                 Animation::new(transition.duration()).with_easing(ease_out),
-                move |row, eased| row.child(bars(transition.values(eased), color)),
+                move |row, eased| {
+                    let values = transition.values(eased);
+                    if command {
+                        row.child(dot_matrix_bars(values, color))
+                    } else {
+                        row.child(bars(values, color))
+                    }
+                },
             )
             .into_any_element()
+    }
+
+    /// Paints Command Mode's outer `1px` rounded border with accent-colored
+    /// viewfinder corners integrated directly into the border path (neutral
+    /// middle spans + accent corners, disjoint masks so no pixel overdraws).
+    fn render_reticle_border(border_color: Hsla, accent_color: Hsla) -> AnyElement {
+        const ARM: f32 = 7.;
+        const RADIUS: f32 = 3.;
+
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let arm = px(ARM);
+                let radii = Corners::all(px(RADIUS));
+                let x0 = bounds.left();
+                let y0 = bounds.top();
+                let x1 = bounds.right();
+                let y1 = bounds.bottom();
+                let w = bounds.size.width;
+                let h = bounds.size.height;
+
+                let paint_masked = |window: &mut Window, mask_bounds: Bounds<Pixels>, color: Hsla| {
+                    if mask_bounds.size.width <= px(0.) || mask_bounds.size.height <= px(0.) {
+                        return;
+                    }
+                    window.with_content_mask(Some(ContentMask { bounds: mask_bounds }), |window| {
+                        window.paint_quad(
+                            outline(bounds, color, BorderStyle::Solid).corner_radii(radii),
+                        );
+                    });
+                };
+
+                // Neutral middle segments (top/bottom and left/right).
+                paint_masked(
+                    window,
+                    Bounds::new(point(x0 + arm, y0), size((w - arm * 2.).max(px(0.)), h)),
+                    border_color,
+                );
+                paint_masked(
+                    window,
+                    Bounds::new(point(x0, y0 + arm), size(w, (h - arm * 2.).max(px(0.)))),
+                    border_color,
+                );
+
+                // Accent viewfinder corners on the exact same outer border track.
+                paint_masked(window, Bounds::new(point(x0, y0), size(arm, arm)), accent_color);
+                paint_masked(
+                    window,
+                    Bounds::new(point(x1 - arm, y0), size(arm, arm)),
+                    accent_color,
+                );
+                paint_masked(
+                    window,
+                    Bounds::new(point(x0, y1 - arm), size(arm, arm)),
+                    accent_color,
+                );
+                paint_masked(
+                    window,
+                    Bounds::new(point(x1 - arm, y1 - arm), size(arm, arm)),
+                    accent_color,
+                );
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 
     /// The width of `content` in the error pill's type, each glyph followed
@@ -300,10 +384,11 @@ impl Overlay {
                 .child(text(label).tracking_wider().nowrap())
         });
 
-        let dismiss = Self::quiet_button("dismiss", cx).on_click(cx.listener(|this, _, _, cx| {
-            this.controller
-                .update(cx, |controller, cx| controller.dismiss_error(cx));
-        }));
+        let dismiss =
+            Self::quiet_button("dismiss", false, cx).on_click(cx.listener(|this, _, _, cx| {
+                this.controller
+                    .update(cx, |controller, cx| controller.dismiss_error(cx));
+            }));
 
         let row = div()
             .self_center()
@@ -378,9 +463,9 @@ impl Render for Overlay {
         }
 
         let cancel = pill.buttons.then(|| {
-            Self::quiet_button("cancel", cx)
+            Self::quiet_button("cancel", pill.command, cx)
                 .self_center()
-                .mr_1()
+                .map(|button| if pill.command { button.mr_1p5() } else { button.mr_1() })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.controller
                         .update(cx, |controller, cx| controller.cancel_recording(cx));
@@ -388,10 +473,10 @@ impl Render for Overlay {
         });
 
         let confirm = pill.buttons.then(|| {
-            Self::round_button("confirm", "check")
+            Self::action_button("confirm", "check", pill.command)
                 .transition_colors()
                 .self_center()
-                .ml_1()
+                .map(|button| if pill.command { button.ml_1p5() } else { button.ml_1() })
                 .bg(p.ac)
                 .text_color(p.ac_on)
                 .hover(|button| button.bg(p.ac_hover))
@@ -407,28 +492,17 @@ impl Render for Overlay {
             (None, None)
         };
 
-        let command_badge = pill.command.then(|| {
-            div()
-                .flex_none()
-                .self_center()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(error_pill::BUTTON_SIZE))
-                .mr_1p5()
-                .px_1()
-                .bg(p.ac_bg)
-                .border_1()
-                .border_color(p.ac)
-                .rounded(px(4.))
-                .font_mono()
-                .type_px(8.5)
-                .text_color(p.ac)
-                .child(text("CMD").tracking_wider().nowrap())
-        });
+        let pad_x = if pill.command {
+            if pill.narrow { 8. } else { 13. }
+        } else if pill.narrow {
+            error_pill::PADDING
+        } else {
+            2. * error_pill::PADDING
+        };
 
         root.child(
             div()
+                .relative()
                 // As wide as its content and centered in the window.
                 .map(|pill_box| match error_left {
                     Some(left) => pill_box.ml(px(left)),
@@ -437,26 +511,28 @@ impl Render for Overlay {
                 .flex_none()
                 .flex()
                 .justify_center()
-                .py_1()
-                .px(px(if pill.narrow {
-                    error_pill::PADDING
-                } else {
-                    2. * error_pill::PADDING
-                }))
+                .py(px(if pill.command { 5. } else { 4. }))
+                .px(px(pad_x))
                 .bg(p.base)
-                .border_1()
-                .border_color(if pill.error || pill.command {
-                    p.ac
-                } else {
-                    p.border_strong
+                .map(|pill_box| {
+                    if pill.command {
+                        pill_box.rounded(px(3.))
+                    } else {
+                        pill_box
+                            .border_1()
+                            .border_color(if pill.error { p.ac } else { p.border_strong })
+                            .rounded(px(16.))
+                    }
                 })
-                .rounded(px(16.))
                 .children(cancel)
-                .children(command_badge)
-                .children(pill.bars.then(|| self.render_bars(p.ac)))
+                .children(pill.bars.then(|| self.render_bars(p.ac, pill.command)))
                 .children(error)
                 .children(confirm)
-                .children(slot_open.then(|| self.render_spinner_slot(p.ac))),
+                .children(slot_open.then(|| self.render_spinner_slot(p.ac)))
+                .children(
+                    pill.command
+                        .then(|| Self::render_reticle_border(p.border_strong, p.ac)),
+                ),
         )
     }
 }

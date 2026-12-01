@@ -866,6 +866,15 @@ pub trait Backend: Send + Sync + 'static {
     /// any currently selected text via Accessibility / UI Automation (never
     /// touching the clipboard).
     fn capture_command_context(&self) -> CommandResult<CommandContext>;
+    /// Captures visible text context from the active window's Accessibility
+    /// tree (window title, focused field label/draft, and visible conversation
+    /// or document text) for Command Mode, after verifying `expected_target`
+    /// is still focused.
+    fn capture_command_screen_context(
+        &self,
+        expected_target: &TargetIdentity,
+        selected_text: Option<&str>,
+    ) -> CommandResult<Option<String>>;
     /// Revalidates `expected_target` immediately before inserting Command Mode
     /// output via a literal paste path (never converting newlines/tabs into
     /// synthetic Enter/Tab keypresses, and never pasting if focus changed or
@@ -876,12 +885,14 @@ pub trait Backend: Send + Sync + 'static {
         expected_target: &TargetIdentity,
     ) -> CommandResult<CommandPasteOutcome>;
     /// Executes a spoken or typed Command Mode instruction via a local AI CLI.
+    #[allow(clippy::too_many_arguments)]
     fn run_command(
         &self,
         provider_id: Option<String>,
         provider_configs: std::collections::BTreeMap<String, CommandProviderConfig>,
         instruction: String,
         selected_text: Option<String>,
+        screen_context: Option<String>,
         app_name: Option<String>,
         domain: Option<String>,
     ) -> CommandResult<CommandExecutionResult>;

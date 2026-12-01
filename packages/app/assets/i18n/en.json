@@ -231,16 +231,14 @@
 	"voiceControl.readyToCopy": "Ready to copy",
 	"voiceControl.copyResult": "Copy",
 	"command.subtitle": "Edit selected text or generate responses in any app using your registered local AI CLIs",
-	"command.providersDescription": "VoxFusion reuses CLIs already installed and signed in on your PC — no separate API keys or accounts needed.",
 	"command.checkingClis": "Checking installed CLIs...",
 	"command.statusReady": "Ready",
 	"command.statusNeedsAuth": "Sign in required",
 	"command.statusUnavailable": "Unavailable",
 	"command.statusNotInstalled": "Not installed",
-	"command.autoMode": "Auto",
 	"command.useAuto": "Switch to Auto",
 	"command.notFoundHint": "Not found in PATH",
-	"command.noReadyCli": "No signed-in AI CLI detected yet. Sign in to Claude Code (`claude`), Codex CLI (`codex login`), or Antigravity CLI (`agy`) in Terminal, then click refresh.",
+	"command.noReadyCli": "No signed-in AI CLI detected yet. Sign in to Claude Code (`claude`), Codex CLI (`codex login`), or Antigravity CLI (`agy`) in Terminal, then leave and reopen Command.",
 	"command.modelSection": "Model & speed",
 	"command.modelLabel": "Model",
 	"command.effortLabel": "Reasoning effort",
@@ -248,5 +246,7 @@
 	"command.speedStandard": "Standard",
 	"command.resetDefaults": "Reset",
 	"command.defaultBadge": "default",
-	"command.noModelsDiscovered": "This CLI did not advertise selectable models — VoxFusion will use its built-in default."
+	"command.noModelsDiscovered": "This CLI did not advertise selectable models — VoxFusion will use its built-in default.",
+	"command.screenContext": "Screen context",
+	"command.screenContextDescription": "Read visible text from the active window so commands understand on-screen conversations and context."
 }

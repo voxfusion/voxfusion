@@ -49,6 +49,7 @@ pub struct Settings {
     pub command_hotkey: Option<String>,
     pub command_provider: Option<String>,
     pub command_provider_configs: BTreeMap<String, CommandProviderConfig>,
+    pub command_screen_context: bool,
     pub save_transcription_history: bool,
     pub onboarding_complete: bool,
     pub onboarding_step: u32,
@@ -71,6 +72,7 @@ impl Default for Settings {
             command_hotkey: Some(DEFAULT_COMMAND_HOTKEY.into()),
             command_provider: None,
             command_provider_configs: BTreeMap::new(),
+            command_screen_context: true,
             save_transcription_history: true,
             onboarding_complete: false,
             onboarding_step: 1,
@@ -181,6 +183,8 @@ impl Settings {
             command_hotkey,
             command_provider,
             command_provider_configs,
+            command_screen_context: parse(get("commandScreenContext"))
+                .unwrap_or(defaults.command_screen_context),
             save_transcription_history: parse(get("saveTranscriptionHistory"))
                 .unwrap_or(defaults.save_transcription_history),
             onboarding_complete,
