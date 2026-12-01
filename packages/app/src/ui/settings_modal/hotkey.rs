@@ -24,6 +24,12 @@ impl SettingsModal {
             t(cx, "settings.holdToSpeakHotkeyDisabledDescription")
         };
 
+        let command_description = if settings.command_hotkey.is_some() {
+            t(cx, "settings.commandHotkeyDescription")
+        } else {
+            t(cx, "settings.commandHotkeyDisabledDescription")
+        };
+
         div()
             .flex()
             .flex_col()
@@ -34,7 +40,7 @@ impl SettingsModal {
                 t(cx, "settings.hotkeyDescription"),
                 false,
                 &self.hands_free_recorder,
-                &self.hold_to_speak_recorder,
+                &[&self.hold_to_speak_recorder, &self.command_recorder],
                 window,
                 cx,
             ))
@@ -44,7 +50,17 @@ impl SettingsModal {
                 hold_description,
                 true,
                 &self.hold_to_speak_recorder,
-                &self.hands_free_recorder,
+                &[&self.hands_free_recorder, &self.command_recorder],
+                window,
+                cx,
+            ))
+            .child(render_hotkey(
+                "COMMAND_MODE_TRIGGER",
+                settings.command_hotkey.as_deref(),
+                command_description,
+                true,
+                &self.command_recorder,
+                &[&self.hands_free_recorder, &self.hold_to_speak_recorder],
                 window,
                 cx,
             ))
@@ -52,7 +68,7 @@ impl SettingsModal {
 }
 
 /// One hotkey: what it is, or what has been pressed while `recorder` records
-/// a new one. Its actions are off while the `other` hotkey is being recorded
+/// a new one. Its actions are off while another hotkey is being recorded
 /// or has a problem to show.
 #[allow(clippy::too_many_arguments)]
 fn render_hotkey(
@@ -61,7 +77,7 @@ fn render_hotkey(
     description: SharedString,
     allow_disable: bool,
     recorder: &Entity<HotkeyRecorder>,
-    other: &Entity<HotkeyRecorder>,
+    others: &[&Entity<HotkeyRecorder>],
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -70,8 +86,10 @@ fn render_hotkey(
     let recording = state.is_recording();
     let error = state.error();
 
-    let other = other.read(cx);
-    let disabled = other.error().is_some() || (other.is_recording() && !recording);
+    let disabled = others.iter().any(|other| {
+        let other = other.read(cx);
+        other.error().is_some() || (other.is_recording() && !recording)
+    });
 
     let (shown, is_unset): (SharedString, bool) = if recording {
         let pending = if state.pending_hotkey().is_empty() {

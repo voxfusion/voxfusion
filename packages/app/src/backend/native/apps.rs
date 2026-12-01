@@ -544,14 +544,9 @@ mod win_apps {
         BOOL(1)
     }
 
-    pub fn get_frontmost_app() -> Option<FrontmostApp> {
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
+    pub fn get_app_for_window_fast(hwnd: HWND, pid: u32) -> Option<FrontmostApp> {
+        if hwnd.0.is_null() || pid == 0 {
             return None;
-        }
-        let mut pid: u32 = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
         let mut exe_path = process_exe_path(pid)?;
         let mut exe_name = exe_path.file_name()?.to_str()?.to_string();
@@ -590,20 +585,32 @@ mod win_apps {
             .unwrap_or(&exe_name);
         let name = friendly_name_for_exe(&bundle_id, stem);
 
-        let (url, domain) = if super::super::browser::is_known_browser(&bundle_id) {
-            let url = super::super::browser::get_frontmost_browser_url(&bundle_id, hwnd.0 as isize);
-            let domain = url.as_deref().and_then(crate::backend::browser_domain);
-            (url, domain)
-        } else {
-            (None, None)
-        };
-
         Some(FrontmostApp {
             name,
             bundle_id,
-            url,
-            domain,
+            url: None,
+            domain: None,
         })
+    }
+
+    pub fn get_frontmost_app() -> Option<FrontmostApp> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        let mut app = get_app_for_window_fast(hwnd, pid)?;
+        if super::super::browser::is_known_browser(&app.bundle_id) {
+            let url =
+                super::super::browser::get_frontmost_browser_url(&app.bundle_id, hwnd.0 as isize);
+            let domain = url.as_deref().and_then(crate::backend::browser_domain);
+            app.url = url;
+            app.domain = domain;
+        }
+        Some(app)
     }
 
     fn resolve_shortcut_target(lnk_path: &Path) -> Option<PathBuf> {
@@ -1345,6 +1352,15 @@ mod win_apps {
 #[cfg(target_os = "windows")]
 pub fn list_installed_apps() -> Vec<InstalledApp> {
     panic::catch_unwind(win_apps::list_installed_apps).unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+pub fn get_app_for_window_fast(hwnd_raw: isize, pid: u32) -> Option<FrontmostApp> {
+    panic::catch_unwind(move || {
+        let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
+        win_apps::get_app_for_window_fast(hwnd, pid)
+    })
+    .unwrap_or(None)
 }
 
 #[cfg(target_os = "windows")]

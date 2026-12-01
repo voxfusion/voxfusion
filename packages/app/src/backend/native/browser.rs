@@ -19,11 +19,23 @@ const CHROMIUM_BUNDLES: &[&str] = &[
     "com.operasoftware.OperaGX",
     "company.thebrowser.Browser",
     "company.thebrowser.dia",
-    "app.zen-browser.zen",
     "com.duckduckgo.macos.browser",
 ];
 
-#[cfg(any(target_os = "windows", test))]
+/// Gecko/Firefox-based macOS browsers (do not support Chromium AppleScript;
+/// URL detection uses Accessibility `AXWebArea.AXURL`).
+#[cfg(any(target_os = "macos", test))]
+const GECKO_BUNDLES: &[&str] = &[
+    "app.zen-browser.zen",
+    "app.zen-browser.zen.twilight",
+    "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
+    "net.waterfox.waterfox",
+    "org.mozilla.librewolf",
+];
+
+#[cfg(any(target_os = "windows", all(test, not(target_os = "macos"))))]
 const WINDOWS_BROWSERS: &[&str] = &[
     "msedge.exe",
     "chrome.exe",
@@ -47,6 +59,7 @@ pub fn is_known_browser(bundle_id: &str) -> bool {
         return SAFARI_BUNDLES
             .iter()
             .chain(CHROMIUM_BUNDLES.iter())
+            .chain(GECKO_BUNDLES.iter())
             .any(|b| b.eq_ignore_ascii_case(bundle_id));
     }
 
@@ -63,6 +76,7 @@ pub fn is_known_browser(bundle_id: &str) -> bool {
             return SAFARI_BUNDLES
                 .iter()
                 .chain(CHROMIUM_BUNDLES.iter())
+                .chain(GECKO_BUNDLES.iter())
                 .any(|b| b.eq_ignore_ascii_case(bundle_id));
         }
         #[cfg(not(test))]
@@ -74,9 +88,15 @@ pub fn is_known_browser(bundle_id: &str) -> bool {
         SAFARI_BUNDLES
             .iter()
             .chain(CHROMIUM_BUNDLES.iter())
+            .chain(GECKO_BUNDLES.iter())
             .chain(WINDOWS_BROWSERS.iter())
             .any(|b| b.eq_ignore_ascii_case(bundle_id))
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn supports_applescript_url(bundle_id: &str) -> bool {
+    applescript_for_bundle(bundle_id).is_some()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -106,10 +126,26 @@ fn applescript_for_bundle(bundle_id: &str) -> Option<String> {
 use crate::backend::normalize_domain;
 
 #[cfg(target_os = "macos")]
-pub fn get_frontmost_browser_url(bundle_id: &str, _pid: i32) -> Option<String> {
-    use std::process::Command;
-    use std::time::Duration;
+pub fn get_frontmost_browser_url(bundle_id: &str, pid: i32) -> Option<String> {
+    get_frontmost_browser_url_until(
+        bundle_id,
+        pid,
+        std::time::Instant::now() + std::time::Duration::from_millis(800),
+    )
+}
 
+#[cfg(target_os = "macos")]
+pub fn get_frontmost_browser_url_until(
+    bundle_id: &str,
+    _pid: i32,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    if Instant::now() >= deadline {
+        return None;
+    }
     let script = applescript_for_bundle(bundle_id)?;
 
     let mut child = Command::new("/usr/bin/osascript")
@@ -121,19 +157,26 @@ pub fn get_frontmost_browser_url(bundle_id: &str, _pid: i32) -> Option<String> {
         .spawn()
         .ok()?;
 
-    // Bound how long we'll wait so a hung browser can't stall recording start.
-    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    // Bound total lookup wall time against the caller's absolute `deadline`
+    // (including spawn time) so a hung browser can't stall capture or recording.
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                let remaining = deadline.checked_duration_since(Instant::now());
+                if remaining.is_none_or(|r| r.is_zero()) {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = std::thread::Builder::new()
+                        .name("browser-osascript-reap".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
                     eprintln!("[browser] osascript timed out for bundle={}", bundle_id);
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                if let Some(rem) = remaining {
+                    std::thread::sleep(rem.min(Duration::from_millis(5)));
+                }
             }
             Err(e) => {
                 eprintln!("[browser] osascript wait error: {}", e);
@@ -142,10 +185,18 @@ pub fn get_frontmost_browser_url(bundle_id: &str, _pid: i32) -> Option<String> {
         }
     };
 
+    if Instant::now() >= deadline {
+        return None;
+    }
+
     let mut stdout_buf = String::new();
     if let Some(mut stdout) = child.stdout.take() {
         use std::io::Read;
         let _ = stdout.read_to_string(&mut stdout_buf);
+    }
+
+    if Instant::now() >= deadline {
+        return None;
     }
 
     if !exit_status.success() {

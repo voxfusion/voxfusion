@@ -7,12 +7,10 @@
 use gpui_kit::{AsyncApp, Context, EventEmitter, Result, Subscription, Task, WeakEntity};
 use std::time::Duration;
 
-use global_hotkey::hotkey::HotKey;
-
 use crate::backend::{self, AppEvent, ShortcutState, SystemKey};
 use crate::events;
-use crate::settings::{DEFAULT_HOLD_TO_SPEAK_HOTKEY, DEFAULT_HOTKEY, Settings};
-use crate::ui::hotkeys::{is_valid_hotkey, system_keys_from_hotkey};
+use crate::settings::Settings;
+use crate::ui::hotkeys::{same_shortcut, system_keys_from_hotkey};
 
 /// How long an exact match of a modifier-only hotkey must stay held, unchanged,
 /// before it fires. Long enough to outlast the modifier transients of key
@@ -28,6 +26,8 @@ pub enum HotkeyRole {
     Toggle,
     /// Records for as long as it is held.
     Hold,
+    /// Each press starts or ends a Command Mode voice instruction.
+    Command,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,27 +133,10 @@ impl SystemHotkey {
 }
 
 /// The hotkeys in `settings`, with the default in place of one that neither
-/// backend can register. Hold-to-speak is optional and stays unset when cleared.
-pub fn dictation_hotkeys(settings: &Settings) -> (String, Option<String>) {
-    let toggle = if is_valid_hotkey(&settings.hotkey) {
-        settings.hotkey.clone()
-    } else {
-        DEFAULT_HOTKEY.to_string()
-    };
-
-    let hold = settings
-        .hold_to_speak_hotkey
-        .as_deref()
-        .filter(|hotkey| !hotkey.trim().is_empty())
-        .map(|hotkey| {
-            if is_valid_hotkey(hotkey) {
-                hotkey.to_string()
-            } else {
-                DEFAULT_HOLD_TO_SPEAK_HOTKEY.to_string()
-            }
-        });
-
-    (toggle, hold)
+/// backend can register. Hold-to-speak and Command Mode are optional and stay
+/// unset when cleared.
+pub fn dictation_hotkeys(settings: &Settings) -> (String, Option<String>, Option<String>) {
+    crate::ui::hotkeys::resolve_effective_hotkeys(settings)
 }
 
 /// What to do about the dictation hotkeys after something they depend on
@@ -163,29 +146,19 @@ pub enum HotkeyPlan {
     Register {
         toggle: String,
         hold: Option<String>,
+        command: Option<String>,
     },
     Unregister,
     Keep,
 }
 
-/// Whether two hotkey strings name the same OS shortcut (for example
-/// `Command+Shift+K` and `Shift+Command+K`, or `Command+K` and `Cmd+K`).
-fn same_shortcut(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Some(a), Some(b)) = (system_keys_from_hotkey(a), system_keys_from_hotkey(b)) {
-        return a.iter().all(|key| b.contains(key)) && b.iter().all(|key| a.contains(key));
-    }
-    if let (Ok(a), Ok(b)) = (a.parse::<HotKey>(), b.parse::<HotKey>()) {
-        return a.id() == b.id();
-    }
-    false
-}
-
-/// Identifies a pair of dictation hotkeys.
-fn registration_key(toggle: &str, hold: Option<&str>) -> String {
-    format!("{toggle}|{}", hold.unwrap_or_default())
+/// Identifies a set of dictation + Command Mode hotkeys.
+fn registration_key(toggle: &str, hold: Option<&str>, command: Option<&str>) -> String {
+    format!(
+        "{toggle}|{}|{}",
+        hold.unwrap_or_default(),
+        command.unwrap_or_default()
+    )
 }
 
 /// `live` says whether dictation may be started at all; `registered` is
@@ -194,6 +167,7 @@ pub fn hotkey_plan(
     live: bool,
     toggle: &str,
     hold: Option<&str>,
+    command: Option<&str>,
     registered: Option<&str>,
     force: bool,
 ) -> HotkeyPlan {
@@ -201,10 +175,11 @@ pub fn hotkey_plan(
         return HotkeyPlan::Unregister;
     }
 
-    if force || registered != Some(registration_key(toggle, hold).as_str()) {
+    if force || registered != Some(registration_key(toggle, hold, command).as_str()) {
         HotkeyPlan::Register {
             toggle: toggle.to_string(),
             hold: hold.map(str::to_string),
+            command: command.map(str::to_string),
         }
     } else {
         HotkeyPlan::Keep
@@ -229,6 +204,10 @@ pub struct Hotkeys {
     /// and never overwrites a newer request's `registered` key.
     generation: u64,
     escape: bool,
+    /// True while any hotkey recorder is capturing input, suppressing both
+    /// modifier-only and global shortcut dispatch so rebinding never starts a
+    /// recording.
+    recorder_active: bool,
     /// The registration changes still to be made, in the order asked for.
     pending: Task<()>,
     _subscription: Subscription,
@@ -243,6 +222,7 @@ impl Hotkeys {
             registered: None,
             generation: 0,
             escape: false,
+            recorder_active: false,
             pending: Task::ready(()),
             _subscription: cx.subscribe(&events::hub(cx), |this, _, event, cx| {
                 this.handle_event(event, cx);
@@ -254,23 +234,24 @@ impl Hotkeys {
         self.registered.as_deref()
     }
 
-    /// Replaces the dictation hotkeys. One hotkey given for both is the
-    /// hands-free hotkey. When `force` is false, any shortcut that is unchanged
+    /// Replaces the dictation and Command Mode hotkeys. Duplicates keep the
+    /// earlier role. When `force` is false, any shortcut that is unchanged
     /// keeps its existing registration without interruption.
     pub fn register_dictation(
         &mut self,
         toggle: String,
         hold: Option<String>,
+        command: Option<String>,
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let key = registration_key(&toggle, hold.as_deref());
+        let key = registration_key(&toggle, hold.as_deref(), command.as_deref());
         self.generation += 1;
         let generation = self.generation;
         self.registered = Some(key.clone());
 
         self.enqueue(cx, async move |this, cx| {
-            Self::replace_dictation(&this, cx, toggle, hold, key, force, generation)
+            Self::replace_dictation(&this, cx, toggle, hold, command, key, force, generation)
                 .await
                 .ok();
         });
@@ -338,23 +319,36 @@ impl Hotkeys {
             .iter()
             .find(|hotkey| hotkey.role == HotkeyRole::Hold)
             .map(|hotkey| hotkey.hotkey.as_str());
-        Some(registration_key(&toggle.hotkey, hold))
+        let command = dictation
+            .iter()
+            .find(|hotkey| hotkey.role == HotkeyRole::Command)
+            .map(|hotkey| hotkey.hotkey.as_str());
+        Some(registration_key(&toggle.hotkey, hold, command))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn replace_dictation(
         this: &WeakEntity<Self>,
         cx: &mut AsyncApp,
         toggle: String,
         hold: Option<String>,
+        command: Option<String>,
         key: String,
         force: bool,
         generation: u64,
     ) -> Result<()> {
         let mut wanted = vec![(toggle, HotkeyRole::Toggle)];
         if let Some(hold) = hold
-            && !same_shortcut(&hold, &wanted[0].0)
+            && !wanted.iter().any(|(existing, _)| same_shortcut(&hold, existing))
         {
             wanted.push((hold, HotkeyRole::Hold));
+        }
+        if let Some(command) = command
+            && !wanted
+                .iter()
+                .any(|(existing, _)| same_shortcut(&command, existing))
+        {
+            wanted.push((command, HotkeyRole::Command));
         }
 
         let Some((removed, to_register)) = this.update(cx, |this, _| {
@@ -415,6 +409,7 @@ impl Hotkeys {
         Self::unregister_shortcuts(cx, removed).await;
 
         let mut added = Vec::new();
+        let mut all_succeeded = true;
         for (hotkey, role) in to_register {
             let system_keys = system_keys_from_hotkey(&hotkey);
             let modifier_only = system_keys.is_some();
@@ -433,15 +428,14 @@ impl Hotkeys {
             });
 
             if let Err(error) = registration.await {
-                log::error!(target: "voice", "hotkey_registration_failed hotkey={hotkey} error={error}");
-                Self::unregister_shortcuts(cx, added).await;
-                this.update(cx, |this, _| {
-                    if this.generation == generation {
-                        this.registered = Self::current_registration_key(&this.dictation);
-                    }
-                })
-                .ok();
-                return Ok(());
+                all_succeeded = false;
+                log::error!(
+                    target: "voice",
+                    "hotkey_registration_failed role={role:?} hotkey={hotkey} error={error}"
+                );
+                // Keep already-registered shortcuts intact so a conflict on an
+                // optional shortcut (Hold or Command) never breaks Hands-Free.
+                continue;
             }
 
             added.push(DictationHotkey {
@@ -457,7 +451,11 @@ impl Hotkeys {
                 return Some(added);
             }
             this.dictation.extend(added);
-            this.registered = Some(key);
+            this.registered = if all_succeeded {
+                Some(key)
+            } else {
+                Self::current_registration_key(&this.dictation)
+            };
             None
         })?;
         if let Some(stale) = stale {
@@ -498,6 +496,9 @@ impl Hotkeys {
                     }
                     return;
                 }
+                if self.recorder_active {
+                    return;
+                }
 
                 let roles = self
                     .dictation
@@ -519,6 +520,7 @@ impl Hotkeys {
             }
             AppEvent::SystemKeysReleased => self.react(SystemHotkey::all_keys_released, cx),
             AppEvent::HotkeyRecorderActive { active } => {
+                self.recorder_active = *active;
                 self.react(|hotkey| hotkey.set_recorder_active(*active), cx);
             }
             _ => {}
@@ -575,6 +577,7 @@ impl Hotkeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{DEFAULT_COMMAND_HOTKEY, DEFAULT_HOTKEY};
     use SystemKey::{LeftControl, LeftOption, LeftShift, RightCommand};
 
     fn released(released: bool) -> Reaction {
@@ -716,12 +719,17 @@ mod tests {
         let settings = Settings {
             hotkey: "K".into(),
             hold_to_speak_hotkey: Some("Alt+Space".into()),
+            command_hotkey: Some("K".into()),
             ..Settings::default()
         };
 
         assert_eq!(
             dictation_hotkeys(&settings),
-            (DEFAULT_HOTKEY.to_string(), Some("Alt+Space".to_string()))
+            (
+                DEFAULT_HOTKEY.to_string(),
+                Some("Alt+Space".to_string()),
+                Some(DEFAULT_COMMAND_HOTKEY.to_string()),
+            )
         );
     }
 
@@ -730,27 +738,31 @@ mod tests {
         let register = HotkeyPlan::Register {
             toggle: "A".into(),
             hold: Some("B".into()),
+            command: Some("C".into()),
         };
 
-        assert_eq!(hotkey_plan(true, "A", Some("B"), None, false), register);
         assert_eq!(
-            hotkey_plan(true, "A", Some("B"), Some("A|C"), false),
+            hotkey_plan(true, "A", Some("B"), Some("C"), None, false),
             register
         );
         assert_eq!(
-            hotkey_plan(true, "A", Some("B"), Some("A|B"), false),
+            hotkey_plan(true, "A", Some("B"), Some("C"), Some("A|D|C"), false),
+            register
+        );
+        assert_eq!(
+            hotkey_plan(true, "A", Some("B"), Some("C"), Some("A|B|C"), false),
             HotkeyPlan::Keep
         );
         assert_eq!(
-            hotkey_plan(true, "A", Some("B"), Some("A|B"), true),
+            hotkey_plan(true, "A", Some("B"), Some("C"), Some("A|B|C"), true),
             register
         );
         assert_eq!(
-            hotkey_plan(false, "A", Some("B"), Some("A|B"), true),
+            hotkey_plan(false, "A", Some("B"), Some("C"), Some("A|B|C"), true),
             HotkeyPlan::Unregister
         );
         assert_eq!(
-            hotkey_plan(false, "A", Some("B"), None, false),
+            hotkey_plan(false, "A", Some("B"), Some("C"), None, false),
             HotkeyPlan::Unregister
         );
     }

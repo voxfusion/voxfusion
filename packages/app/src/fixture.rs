@@ -71,6 +71,14 @@ pub struct FixtureData {
     #[serde(default)]
     pub frontmost_app: Option<FrontmostApp>,
     #[serde(default)]
+    pub command_providers: Vec<CommandProviderInfo>,
+    #[serde(default)]
+    pub selected_text: Option<String>,
+    #[serde(default)]
+    pub screen_context: Option<String>,
+    #[serde(default)]
+    pub command_output: Option<String>,
+    #[serde(default)]
     pub update: Option<UpdateInfo>,
     /// The step the voice overlay's wave is held at.
     #[serde(default)]
@@ -285,6 +293,7 @@ impl Backend for FixtureBackend {
         _domain: Option<String>,
         _fallback_style: String,
         _retain_recording: bool,
+        _command_mode: bool,
     ) -> CommandResult<TranscriptionResult> {
         self.gate("transcribe_audio")?;
         Ok(TranscriptionResult {
@@ -807,6 +816,150 @@ impl Backend for FixtureBackend {
 
     fn unregister_shortcut(&self, _shortcut: &str) -> CommandResult<()> {
         Ok(())
+    }
+
+    fn list_command_providers(&self) -> CommandResult<Vec<CommandProviderInfo>> {
+        self.gate("list_command_providers")?;
+        Ok(self.with(|data| data.command_providers.clone()))
+    }
+
+    fn capture_command_context(&self) -> CommandResult<CommandContext> {
+        self.gate("capture_command_context")?;
+        Ok(self.with(|data| {
+            let frontmost = data.frontmost_app.clone();
+            let selection_hash = data.selected_text.as_deref().map(|s| {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in s.as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h
+            });
+            let target = TargetIdentity {
+                app_id: frontmost.as_ref().map(|a| a.bundle_id.clone()),
+                pid: frontmost.as_ref().map(|_| 4242),
+                window_id: frontmost.as_ref().map(|_| 1),
+                element_hash: frontmost.as_ref().map(|_| 777),
+                domain: frontmost.as_ref().and_then(|a| a.domain.clone()),
+                document_hash: None,
+                selection_range: Some((
+                    0,
+                    data.selected_text
+                        .as_deref()
+                        .map_or(0, |s| s.encode_utf16().count() as u64),
+                )),
+                selection_marker_bytes: None,
+                selection_hash,
+                selection_unverifiable: false,
+            };
+            CommandContext {
+                frontmost,
+                selected_text: data.selected_text.clone(),
+                target,
+            }
+        }))
+    }
+
+    fn capture_command_screen_context(
+        &self,
+        _expected_target: &TargetIdentity,
+        _selected_text: Option<&str>,
+    ) -> CommandResult<Option<String>> {
+        self.gate("capture_command_screen_context")?;
+        Ok(self.with(|data| data.screen_context.clone()))
+    }
+
+    fn paste_command_output(
+        &self,
+        _text: &str,
+        expected_target: &TargetIdentity,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> CommandResult<CommandPasteOutcome> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(CommandPasteOutcome::Cancelled);
+        }
+        self.gate("paste_command_output")?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(CommandPasteOutcome::Cancelled);
+        }
+        let current = self.with(|data| {
+            let selection_hash = data.selected_text.as_deref().map(|s| {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in s.as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h
+            });
+            TargetIdentity {
+                app_id: data.frontmost_app.as_ref().map(|a| a.bundle_id.clone()),
+                pid: data.frontmost_app.as_ref().map(|_| 4242),
+                window_id: data.frontmost_app.as_ref().map(|_| 1),
+                element_hash: data.frontmost_app.as_ref().map(|_| 777),
+                domain: data.frontmost_app.as_ref().and_then(|a| a.domain.clone()),
+                document_hash: None,
+                selection_range: Some((
+                    0,
+                    data.selected_text
+                        .as_deref()
+                        .map_or(0, |s| s.encode_utf16().count() as u64),
+                )),
+                selection_marker_bytes: None,
+                selection_hash,
+                selection_unverifiable: false,
+            }
+        });
+        if !expected_target.matches(&current) {
+            return Ok(CommandPasteOutcome::TargetChanged);
+        }
+        Ok(CommandPasteOutcome::Pasted)
+    }
+
+    fn run_command(
+        &self,
+        provider_id: Option<String>,
+        _provider_configs: std::collections::BTreeMap<String, crate::backend::CommandProviderConfig>,
+        instruction: String,
+        selected_text: Option<String>,
+        _screen_context: Option<String>,
+        _app_name: Option<String>,
+        _domain: Option<String>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> CommandResult<CommandExecutionResult> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Command cancelled.".to_string());
+        }
+        self.gate("run_command")?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Command cancelled.".to_string());
+        }
+        let (provider_id, provider_name, output) = self.with(|data| {
+            let chosen = provider_id
+                .as_deref()
+                .and_then(|id| data.command_providers.iter().find(|p| p.id == id))
+                .or_else(|| {
+                    data.command_providers
+                        .iter()
+                        .find(|p| p.status == CommandCliStatus::Ready)
+                });
+            let (id, name) = match chosen {
+                Some(p) => (p.id.clone(), p.name.clone()),
+                None => ("claude".to_string(), "Claude Code".to_string()),
+            };
+            let output = data.command_output.clone().unwrap_or_else(|| {
+                match selected_text.filter(|s| !s.trim().is_empty()) {
+                    Some(text) => format!("{text} [applied: {instruction}]"),
+                    None => format!("Result for: {instruction}"),
+                }
+            });
+            (id, name, output)
+        });
+        Ok(CommandExecutionResult {
+            provider_id,
+            provider_name,
+            output,
+            processing_time_ms: 850,
+        })
     }
 }
 

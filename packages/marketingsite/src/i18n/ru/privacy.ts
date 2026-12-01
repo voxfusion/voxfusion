@@ -1,10 +1,10 @@
 export const privacy = {
 	"privacy.title": "Privacy Policy",
 	"privacy.meta.description":
-		"Read the VoxFusion Privacy Policy. Transcription runs on your device, and we never collect, transmit, or store your audio or transcribed text on any server.",
-	"privacy.lastUpdated": "Last updated: November 29, 2026",
+		"Read the VoxFusion Privacy Policy. Speech recognition runs on your device, and we never collect, transmit, or store your audio or transcribed text—optional Command Mode sends text only to your local AI CLI.",
+	"privacy.lastUpdated": "Last updated: December 1, 2026",
 	"privacy.intro":
-		"VoxFusion is a local-first application, and voice transcription runs on your Mac or Windows PC. We do not collect, transmit, or store your audio recordings or transcribed text on any server. This Privacy Policy explains the limited data we process. This Policy follows Federal Law No. 152-FZ dated July 27, 2006 “On Personal Data” and other applicable laws of the Russian Federation.",
+		"VoxFusion is a local-first application, and voice transcription runs on your Mac or Windows PC. We do not collect, transmit, or store your audio recordings or transcribed text on any server. If you invoke optional Command Mode, VoxFusion passes your locally transcribed instruction and relevant text context directly to the local AI CLI you choose on your device, which may transmit that text to its own provider under that provider’s terms. This Privacy Policy explains the limited data we process. This Policy follows Federal Law No. 152-FZ dated July 27, 2006 “On Personal Data” and other applicable laws of the Russian Federation.",
 	"privacy.section1.title": "1. General provisions",
 	"privacy.section1.p1":
 		"1.1. The personal data operator is Individual Entrepreneur Grigoriy Alekseevich Tokarev (the “Operator”).",
@@ -22,7 +22,7 @@ export const privacy = {
 	"privacy.section2.p4": "2.4. We do not require an account, email, or any sign-up.",
 	"privacy.section3.title": "3. What we do process",
 	"privacy.section3.p1":
-		"3.1. Release builds send pseudonymous product-usage events (such as page views, feature usage, and app version) to PostHog in the European Union. These events contain metadata only, with no audio, no transcribed text, no dictated content, and no crash reports (errors are logged only on your device). Your audio recordings and transcriptions never leave your device.",
+		"3.1. Release builds send pseudonymous product-usage events (such as page views, feature usage, and app version) to PostHog in the European Union. These events contain metadata only, with no audio, no transcribed text, no dictated content, and no crash reports (errors are logged only on your device). Your audio recordings never leave your device, and your dictated text stays on your device unless you invoke Command Mode with an external AI CLI (see Section 6.2).",
 	"privacy.section3.p2":
 		"3.2. To count unique installations, the app stores a random pseudonymous identifier (a “distinct_id”) in a local analytics_id file inside the app’s data folder on your device. The app does not derive this identifier from your name, email, or other identity data, and we never link it to you.",
 	"privacy.section3.p3":
@@ -43,18 +43,20 @@ export const privacy = {
 		"5.1. The Operator processes analytics events and support correspondence under its legitimate interests (Article 6, Clause 1, Subclause 7 of Federal Law No. 152-FZ). The Operator also relies on the data subject’s consent (Article 6, Clause 1, Subclause 1).",
 	"privacy.section6.title": "6. Transfer of data to third parties",
 	"privacy.section6.p1":
-		"6.1. We never transfer your audio or transcribed text to any third party. That data never leaves your device.",
+		"6.1. The Operator never transfers your audio recordings or transcribed text to any third party. For standard dictation, your audio and transcribed text never leave your device.",
 	"privacy.section6.p2":
-		"6.2. PostHog (in the European Union) processes app analytics events, and Umami processes website visit statistics. Each provider acts as a processor on the Operator’s behalf under a data processing agreement. Neither provider ever receives your audio recordings or transcriptions because those files never leave your device.",
+		"6.2. Optional Command Mode: When you trigger Command Mode, speech recognition still runs locally on your device and your audio never leaves your device. VoxFusion passes your transcribed instruction, any selected text, the active application name and browser domain (when available), and—only if you explicitly enable Screen Context in Command settings (off by default, macOS only)—visible text from the active window directly to the local AI CLI you select in Command settings—or, if you have not chosen one yet, the first installed and signed-in CLI among Claude Code, Codex CLI, and Antigravity CLI. That CLI operates under your own account and may transmit that text to its respective AI provider under that provider’s privacy policy and terms; the Operator does not proxy, receive, or store Command Mode prompts or outputs. VoxFusion skips reading selected text and Screen Context in password fields, Secure Keyboard Entry, and known password managers.",
 	"privacy.section6.p3":
-		"6.3. We do not sell, exchange, or share personal data with third parties for marketing purposes.",
+		"6.3. PostHog (in the European Union) processes app analytics events, and Umami processes website visit statistics. Each provider acts as a processor on the Operator’s behalf under a data processing agreement. Neither provider ever receives your audio recordings, transcriptions, or Command Mode prompts and outputs.",
 	"privacy.section6.p4":
-		"6.4. The Operator discloses data to authorized government authorities when Russian law requires disclosure.",
+		"6.4. We do not sell, exchange, or share personal data with third parties for marketing purposes.",
+	"privacy.section6.p5":
+		"6.5. The Operator discloses data to authorized government authorities when Russian law requires disclosure.",
 	"privacy.section7.title": "7. Data retention",
 	"privacy.section7.p1":
 		"7.1. By default, VoxFusion saves audio recordings locally on your device alongside the transcription history, keeping only the latest 20 recordings and deleting older recordings automatically after each successful transcription. It also keeps a recording from a failed transcription so you can retry it. You can turn off saving new transcriptions and recordings at any time in Settings → Privacy → Save transcription history; while off, temporary recordings are discarded immediately after transcription (including failed attempts). Recordings never leave your device.",
 	"privacy.section7.p2":
-		"7.2. Transcribed text and dictionary entries stay on your device until you delete them. The Operator holds no copy.",
+		"7.2. Transcribed text and dictionary entries stay on your device until you delete them. When Save transcription history is enabled, Command Mode also saves generated outputs locally in your history (including when insertion falls back to Copy). The Operator holds no copy. If you use Command Mode, any text sent by your chosen local AI CLI to its provider is governed by that provider’s retention policy.",
 	"privacy.section7.p3":
 		"7.3. We keep analytics events for up to 12 months from the date of receipt.",
 	"privacy.section8.title": "8. User rights",

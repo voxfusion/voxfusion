@@ -140,6 +140,437 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
+/// Availability of an installed local AI CLI used by Command Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandCliStatus {
+    Ready,
+    NeedsAuth,
+    /// Installed, but this version cannot run in a restricted text-only mode
+    /// safely (for example missing tool/hook/MCP isolation flags).
+    Unavailable,
+    NotInstalled,
+}
+
+/// One reasoning / thinking effort level dynamically reported by a local AI CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandEffortOption {
+    /// Exact protocol value passed back to the CLI (e.g. `"low"`, `"medium"`, `"high"`).
+    pub id: String,
+    /// Human-readable label shown in the UI (e.g. `"Low"`, `"Extra"`).
+    pub name: String,
+}
+
+/// One non-standard speed / service tier dynamically reported by a local AI CLI
+/// (Standard speed is always the implicit `None` baseline).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSpeedOption {
+    /// Exact protocol value passed back to the CLI (e.g. `"priority"`, `"ultrafast"`, `"fast"`).
+    pub id: String,
+    /// Human-readable label from the CLI (e.g. `"Fast"`, `"Ultrafast"`).
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// When set, this tier is currently unavailable (e.g. Claude fast mode
+    /// cooldown) and cannot be selected or executed.
+    #[serde(default)]
+    pub disabled_reason: Option<String>,
+}
+
+/// One model dynamically advertised by a local AI CLI's native protocol
+/// (Claude `initialize`, Codex `app-server` `model/list`, or `agy acp` `session/new`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandModelInfo {
+    /// Exact model ID passed back to the CLI (e.g. `"gpt-6-luna"`, `"haiku"`, `"gemini-3.8-flash"`).
+    pub id: String,
+    /// Human-readable display name from the CLI.
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Reasoning/thinking effort levels supported by this model.
+    #[serde(default)]
+    pub effort_levels: Vec<CommandEffortOption>,
+    /// Optional non-standard speed tiers advertised by this model (`Standard` is implicit `None`).
+    #[serde(default)]
+    pub speed_tiers: Vec<CommandSpeedOption>,
+    /// Whether the CLI marked this model as its own default.
+    #[serde(default)]
+    pub cli_default: bool,
+}
+
+/// Per-provider Command Mode execution preferences persisted in `settings.json`.
+/// `None` for any field means use the Command Mode default (or Standard speed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandProviderConfig {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub speed: Option<String>,
+}
+
+impl CommandProviderConfig {
+    pub fn has_overrides(&self) -> bool {
+        self.model.is_some() || self.effort.is_some() || self.speed.is_some()
+    }
+}
+
+/// One local AI CLI provider (`claude`, `codex`, `agy`) discovered on the user's PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub status: CommandCliStatus,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Models, effort levels, and speed tiers dynamically discovered from this
+    /// CLI's native protocol when `status == CommandCliStatus::Ready`.
+    #[serde(default)]
+    pub models: Vec<CommandModelInfo>,
+    /// Recommended Command Mode default model ID chosen from `models`.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Recommended Command Mode default effort level ID for `default_model`.
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    /// Monotonic snapshot revision stamped under the catalog cache lock so
+    /// concurrent discovery refreshes and execution updates merge in order.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Picks Command Mode's fast, lightweight default `(model_id, effort_id)` from
+/// a provider's live model catalog:
+/// - Codex: first `luna` model with `low` effort.
+/// - Claude: first `haiku` model with `low` effort.
+/// - Antigravity: first `flash` model with `low` effort.
+/// Falls back to the CLI's own default model (or first model) and `low` effort
+/// (or first advertised effort level) whenever the preferred family isn't present.
+pub fn pick_command_mode_defaults(
+    provider_id: &str,
+    models: &[CommandModelInfo],
+) -> (Option<String>, Option<String>) {
+    if models.is_empty() {
+        return (None, None);
+    }
+
+    let preferred_needle = match provider_id {
+        "codex" => Some("luna"),
+        "claude" => Some("haiku"),
+        "agy" => Some("flash"),
+        _ => None,
+    };
+
+    let chosen = preferred_needle
+        .and_then(|needle| {
+            models.iter().find(|m| {
+                m.id.to_ascii_lowercase().contains(needle)
+                    || m.name.to_ascii_lowercase().contains(needle)
+            })
+        })
+        .or_else(|| models.iter().find(|m| m.cli_default))
+        .unwrap_or(&models[0]);
+
+    let effort = chosen
+        .effort_levels
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case("low"))
+        .or_else(|| chosen.effort_levels.first())
+        .map(|e| e.id.clone());
+
+    (Some(chosen.id.clone()), effort)
+}
+
+/// Resolves the effective `(model, effort, speed)` for `provider` given any
+/// user-saved overrides, clamping every value to what `provider.models`
+/// actually advertises. Shared by `CommandPage` and native execution so the UI
+/// and CLI invocation always agree.
+pub fn resolve_command_model_config(
+    provider: &CommandProviderInfo,
+    saved: Option<&CommandProviderConfig>,
+) -> CommandProviderConfig {
+    if provider.models.is_empty() {
+        return CommandProviderConfig::default();
+    }
+
+    let chosen_model = saved
+        .and_then(|cfg| cfg.model.as_deref())
+        .and_then(|wanted| {
+            provider
+                .models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(wanted))
+        })
+        .or_else(|| {
+            provider.default_model.as_deref().and_then(|def| {
+                provider
+                    .models
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(def))
+            })
+        })
+        .or_else(|| provider.models.iter().find(|m| m.cli_default))
+        .unwrap_or(&provider.models[0]);
+
+    let effort = if chosen_model.effort_levels.is_empty() {
+        None
+    } else {
+        saved
+            .and_then(|cfg| cfg.effort.as_deref())
+            .and_then(|wanted| {
+                chosen_model
+                    .effort_levels
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case(wanted))
+                    .map(|e| e.id.clone())
+            })
+            .or_else(|| {
+                chosen_model
+                    .effort_levels
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case("low"))
+                    .map(|e| e.id.clone())
+            })
+            .or_else(|| {
+                provider.default_effort.as_deref().and_then(|def| {
+                    chosen_model
+                        .effort_levels
+                        .iter()
+                        .find(|e| e.id.eq_ignore_ascii_case(def))
+                        .map(|e| e.id.clone())
+                })
+            })
+            .or_else(|| chosen_model.effort_levels.first().map(|e| e.id.clone()))
+    };
+
+    let speed = saved
+        .and_then(|cfg| cfg.speed.as_deref())
+        .and_then(|wanted| {
+            chosen_model
+                .speed_tiers
+                .iter()
+                .find(|s| s.disabled_reason.is_none() && s.id.eq_ignore_ascii_case(wanted))
+                .map(|s| s.id.clone())
+        });
+
+    CommandProviderConfig {
+        model: Some(chosen_model.id.clone()),
+        effort,
+        speed,
+    }
+}
+
+/// Resolves which provider should handle a Command Mode request.
+///
+/// Shared between `CommandPage` and backend execution so both agree:
+/// - `None` (Auto) picks the first `Ready` CLI.
+/// - `Some(id)` (explicit user choice) strictly uses that provider and NEVER
+///   silently redirects selected text to a different vendor if the pinned CLI
+///   is signed out, unavailable, or uninstalled.
+pub fn resolve_command_provider<'a>(
+    preferred_id: Option<&str>,
+    providers: &'a [CommandProviderInfo],
+) -> Result<&'a CommandProviderInfo, String> {
+    let explicit = preferred_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("auto"));
+
+    if let Some(id) = explicit {
+        let provider = providers
+            .iter()
+            .find(|info| info.id.eq_ignore_ascii_case(id))
+            .ok_or_else(|| format!("Unknown Command Mode CLI: {id}"))?;
+        return match provider.status {
+            CommandCliStatus::Ready => Ok(provider),
+            CommandCliStatus::NeedsAuth => Err(format!(
+                "{} is not signed in. {}",
+                provider.name,
+                provider
+                    .detail
+                    .as_deref()
+                    .unwrap_or("Sign in via Terminal first.")
+            )),
+            CommandCliStatus::Unavailable => Err(format!(
+                "{} cannot run in text-only mode. {}",
+                provider.name,
+                provider
+                    .detail
+                    .as_deref()
+                    .unwrap_or("Update the CLI or choose another provider.")
+            )),
+            CommandCliStatus::NotInstalled => Err(format!(
+                "{} (`{}`) is not installed on this PC.",
+                provider.name, provider.command
+            )),
+        };
+    }
+
+    if let Some(ready) = providers
+        .iter()
+        .find(|info| info.status == CommandCliStatus::Ready)
+    {
+        return Ok(ready);
+    }
+
+    if let Some(needs_auth) = providers
+        .iter()
+        .find(|info| info.status == CommandCliStatus::NeedsAuth)
+    {
+        return Err(format!(
+            "{} is installed but not signed in. {}",
+            needs_auth.name,
+            needs_auth
+                .detail
+                .as_deref()
+                .unwrap_or("Sign in via Terminal first.")
+        ));
+    }
+
+    if let Some(unavailable) = providers
+        .iter()
+        .find(|info| info.status == CommandCliStatus::Unavailable)
+    {
+        return Err(format!(
+            "{} cannot run in text-only mode. {}",
+            unavailable.name,
+            unavailable
+                .detail
+                .as_deref()
+                .unwrap_or("Update the CLI or choose another provider.")
+        ));
+    }
+
+    Err(
+        "No registered AI CLI found. Install and sign in to Claude Code, Codex CLI, or Antigravity CLI."
+            .to_string(),
+    )
+}
+
+/// Stable OS-level identity of the window, UI element, and selection that had
+/// focus when a Command Mode instruction began, used to revalidate before
+/// inserting output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetIdentity {
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub window_id: Option<u64>,
+    #[serde(default)]
+    pub element_hash: Option<u64>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub document_hash: Option<u64>,
+    #[serde(default)]
+    pub selection_range: Option<(u64, u64)>,
+    #[serde(default)]
+    pub selection_marker_bytes: Option<(Vec<u8>, Vec<u8>)>,
+    #[serde(default)]
+    pub selection_hash: Option<u64>,
+    #[serde(default)]
+    pub selection_unverifiable: bool,
+}
+
+impl TargetIdentity {
+    /// Returns true when we captured a concrete app bundle/executable ID and
+    /// process ID that can be verified at paste time.
+    pub fn is_verifiable(&self) -> bool {
+        self.pid.is_some() && self.app_id.is_some()
+    }
+
+    /// Returns true when the caret or selection has an exact, verifiable
+    /// document-relative range or marker-byte identity.
+    pub fn has_verified_selection_location(&self) -> bool {
+        if self.selection_unverifiable {
+            return false;
+        }
+        self.selection_range.is_some() || self.selection_marker_bytes.is_some()
+    }
+
+    /// Returns true when both targets are verifiable and still point to the
+    /// same app, process, window, focused UI element, browser domain/document,
+    /// and selection snapshot. Any captured identity component that changed or
+    /// can no longer be identified fails verification.
+    pub fn matches(&self, current: &TargetIdentity) -> bool {
+        if !self.is_verifiable() || !current.is_verifiable() {
+            return false;
+        }
+        if self.selection_unverifiable || current.selection_unverifiable {
+            return false;
+        }
+        if self.pid != current.pid || self.app_id != current.app_id {
+            return false;
+        }
+        if self.window_id != current.window_id {
+            return false;
+        }
+        if self.element_hash != current.element_hash {
+            return false;
+        }
+        if self.domain.is_some() && self.domain != current.domain {
+            return false;
+        }
+        if self.document_hash.is_some() && self.document_hash != current.document_hash {
+            return false;
+        }
+        if self.selection_range != current.selection_range {
+            return false;
+        }
+        if self.selection_marker_bytes != current.selection_marker_bytes {
+            return false;
+        }
+        if self.selection_hash != current.selection_hash {
+            return false;
+        }
+        true
+    }
+}
+
+/// Outcome of an atomic, target-validated Command Mode paste attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPasteOutcome {
+    Pasted,
+    TargetChanged,
+    Unavailable,
+    Cancelled,
+}
+
+/// Atomic snapshot of the focused app, target identity, and selected text
+/// captured at the moment Command Mode begins.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandContext {
+    #[serde(default)]
+    pub frontmost: Option<FrontmostApp>,
+    #[serde(default)]
+    pub selected_text: Option<String>,
+    #[serde(default)]
+    pub target: TargetIdentity,
+}
+
+/// Output produced by running a Command Mode instruction through a local AI CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandExecutionResult {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub output: String,
+    pub processing_time_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelKind {
@@ -280,6 +711,8 @@ pub enum AppEvent {
     TranscriptionCreated,
     /// Every transcription was deleted.
     TranscriptionsCleared,
+    /// A Command Mode CLI's readiness or discovered model catalog updated during execution.
+    CommandProviderUpdated(CommandProviderInfo),
     Navigate(String),
     SelectMicrophone(String),
     CheckForUpdates,
@@ -346,6 +779,7 @@ pub trait Backend: Send + Sync + 'static {
         domain: Option<String>,
         fallback_style: String,
         retain_recording: bool,
+        command_mode: bool,
     ) -> CommandResult<TranscriptionResult>;
     /// Deletes a recording that is not kept in history, such as a cancelled
     /// recording or one opted out of retention.
@@ -453,6 +887,53 @@ pub trait Backend: Send + Sync + 'static {
     /// releases arrive as [`AppEvent::GlobalShortcut`].
     fn register_shortcut(&self, shortcut: &str) -> CommandResult<()>;
     fn unregister_shortcut(&self, shortcut: &str) -> CommandResult<()>;
+
+    // ---- command mode ----
+    /// Discovers installed and authenticated AI CLIs (`claude`, `codex`, `agy`).
+    fn list_command_providers(&self) -> CommandResult<Vec<CommandProviderInfo>>;
+    /// Pre-warms the Command Mode CLI readiness/policy probe in the background
+    /// while the user is speaking so stop-to-paste latency does not pay cold
+    /// probe overhead.
+    fn warm_command_provider(&self, _provider_id: Option<String>) {}
+    /// Terminates any in-flight Command Mode CLI execution requested by the
+    /// user (e.g. pressing Escape while processing).
+    fn cancel_command(&self) {}
+    /// Atomically captures the frontmost application, its target identity, and
+    /// any currently selected text via Accessibility / UI Automation (never
+    /// touching the clipboard).
+    fn capture_command_context(&self) -> CommandResult<CommandContext>;
+    /// Captures visible text context from the active window's Accessibility
+    /// tree (window title, focused field label/draft, and visible conversation
+    /// or document text) for Command Mode, after verifying `expected_target`
+    /// is still focused.
+    fn capture_command_screen_context(
+        &self,
+        expected_target: &TargetIdentity,
+        selected_text: Option<&str>,
+    ) -> CommandResult<Option<String>>;
+    /// Revalidates `expected_target` immediately before inserting Command Mode
+    /// output via a literal paste path (never converting newlines/tabs into
+    /// synthetic Enter/Tab keypresses, and never pasting if focus changed or
+    /// the focused target cannot be verified).
+    fn paste_command_output(
+        &self,
+        text: &str,
+        expected_target: &TargetIdentity,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> CommandResult<CommandPasteOutcome>;
+    /// Executes a spoken or typed Command Mode instruction via a local AI CLI.
+    #[allow(clippy::too_many_arguments)]
+    fn run_command(
+        &self,
+        provider_id: Option<String>,
+        provider_configs: std::collections::BTreeMap<String, CommandProviderConfig>,
+        instruction: String,
+        selected_text: Option<String>,
+        screen_context: Option<String>,
+        app_name: Option<String>,
+        domain: Option<String>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> CommandResult<CommandExecutionResult>;
 }
 
 pub type SharedBackend = Arc<dyn Backend>;

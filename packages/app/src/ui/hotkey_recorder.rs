@@ -14,21 +14,22 @@ use crate::backend::{self, AppEvent, SystemKey, command_error};
 use crate::events;
 use crate::settings::SettingsStore;
 use crate::ui::hotkeys::{
-    hotkey_display_name, system_hotkey_from_keys, validate_hands_free_hotkey,
+    hotkey_display_name, same_shortcut, system_hotkey_from_keys, validate_hands_free_hotkey,
     validate_hold_to_speak_hotkey,
 };
 
-/// Which of the two dictation hotkeys a recorder sets.
+/// Which of the dictation or Command Mode hotkeys a recorder sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyKind {
     HandsFree,
     HoldToSpeak,
+    Command,
 }
 
 impl HotkeyKind {
     fn validate(self, hotkey: &str) -> Option<&'static str> {
         match self {
-            HotkeyKind::HandsFree => validate_hands_free_hotkey(hotkey),
+            HotkeyKind::HandsFree | HotkeyKind::Command => validate_hands_free_hotkey(hotkey),
             HotkeyKind::HoldToSpeak => validate_hold_to_speak_hotkey(hotkey),
         }
     }
@@ -37,6 +38,7 @@ impl HotkeyKind {
         SettingsStore::update(cx, |settings| match self {
             HotkeyKind::HandsFree => settings.hotkey = hotkey,
             HotkeyKind::HoldToSpeak => settings.hold_to_speak_hotkey = Some(hotkey),
+            HotkeyKind::Command => settings.command_hotkey = Some(hotkey),
         });
     }
 }
@@ -235,10 +237,10 @@ impl HotkeyRecorder {
         }
     }
 
-    /// Disables the optional hold-to-speak hotkey, ending any in-progress
-    /// recording or error on this recorder.
+    /// Disables an optional hotkey (hold-to-speak or Command Mode), ending any
+    /// in-progress recording or error on this recorder.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.kind != HotkeyKind::HoldToSpeak {
+        if self.kind == HotkeyKind::HandsFree {
             return;
         }
 
@@ -248,8 +250,11 @@ impl HotkeyRecorder {
         if self.recording {
             self.finish_recording(cx);
         }
-        SettingsStore::update(cx, |settings| {
-            settings.hold_to_speak_hotkey = None;
+        let kind = self.kind;
+        SettingsStore::update(cx, |settings| match kind {
+            HotkeyKind::HoldToSpeak => settings.hold_to_speak_hotkey = None,
+            HotkeyKind::Command => settings.command_hotkey = None,
+            HotkeyKind::HandsFree => {}
         });
         cx.notify();
     }
@@ -306,10 +311,42 @@ impl HotkeyRecorder {
     }
 
     /// Saves `hotkey` and ends the recording, unless the hotkey is not
-    /// allowed: then the reason is shown and recording goes on.
+    /// allowed or conflicts with another active trigger: then the reason is
+    /// shown and recording goes on.
     fn save(&mut self, hotkey: String, cx: &mut Context<Self>) {
         if let Some(reason) = self.kind.validate(&hotkey) {
             self.error = Some(reason.into());
+            cx.notify();
+            return;
+        }
+
+        let settings = SettingsStore::get(cx);
+        let (effective_toggle, effective_hold, effective_command) =
+            crate::ui::hotkeys::resolve_effective_hotkeys(&settings);
+        let conflicts = match self.kind {
+            HotkeyKind::HandsFree => {
+                effective_hold
+                    .as_deref()
+                    .is_some_and(|other| same_shortcut(&hotkey, other))
+                    || effective_command
+                        .as_deref()
+                        .is_some_and(|other| same_shortcut(&hotkey, other))
+            }
+            HotkeyKind::HoldToSpeak => {
+                same_shortcut(&hotkey, &effective_toggle)
+                    || effective_command
+                        .as_deref()
+                        .is_some_and(|other| same_shortcut(&hotkey, other))
+            }
+            HotkeyKind::Command => {
+                same_shortcut(&hotkey, &effective_toggle)
+                    || effective_hold
+                        .as_deref()
+                        .is_some_and(|other| same_shortcut(&hotkey, other))
+            }
+        };
+        if conflicts {
+            self.error = Some(crate::ui::t(cx, "settings.hotkeyConflict"));
             cx.notify();
             return;
         }

@@ -2,14 +2,14 @@ export const security = {
 	"security.title": "Security",
 	"security.meta.description":
 		"Learn how VoxFusion protects your data with on-device transcription, local-only storage, and Apple-notarized macOS builds with no server-side audio processing.",
-	"security.lastUpdated": "Last updated: November 29, 2026",
+	"security.lastUpdated": "Last updated: December 1, 2026",
 	"security.intro":
 		"VoxFusion treats user data protection as a priority. VoxFusion is a local-first application that transcribes audio on your Mac or Windows PC so audio never leaves your device. This document describes our measures under Federal Law No. 149-FZ dated July 27, 2006 “On Information, Information Technologies, and Information Protection.”",
 	"security.section1.title": "1. Security architecture",
 	"security.section1.p1":
 		"1.1. Speech recognition runs on the User’s device with a local model. The Service never transmits audio data over the network.",
 	"security.section1.p2":
-		"1.2. The Service stores transcribed text only on the User’s device. No server-side component receives audio or transcribed text.",
+		"1.2. The Service stores transcribed text only on the User’s device, and the Operator runs no server-side component that receives audio or transcribed text. If the User invokes optional Command Mode, VoxFusion hands the text prompt directly to the local AI CLI the User chose in Command settings—or, if none has been chosen yet, the first installed and signed-in CLI among Claude Code, Codex CLI, and Antigravity CLI (never audio)—which may transmit that text to its own AI provider under that provider’s terms.",
 	"security.section1.p3":
 		"1.3. The app requests only the permissions it needs: microphone access to record, and on macOS Accessibility permission to insert text into other apps. Optional macOS features may also request System Audio Recording (to muffle other apps while recording) and Automation / Apple Events (to read the active browser tab domain for per-site dictionaries and styles).",
 	"security.section2.title": "2. Data protection at rest",

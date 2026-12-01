@@ -1,7 +1,7 @@
 //! The level bars: a wave that travels along ten bars and grows with the
 //! voice.
 
-use gpui_kit::{Bounds, Corners, Hsla, IntoElement, Styled as _, canvas, fill, point, px};
+use gpui_kit::{Bounds, Corners, Hsla, IntoElement, Styled as _, canvas, fill, point, px, size};
 use std::time::Duration;
 
 pub const NUM_BARS: usize = 10;
@@ -85,6 +85,62 @@ pub fn bars(heights: [f32; NUM_BARS], color: Hsla) -> impl IntoElement {
                     )
                     .corner_radii(Corners::all(px(BAR_WIDTH / 2.))),
                 );
+            }
+        },
+    )
+    .w(px(width))
+    .flex_none()
+}
+
+/// Command Mode's 5×10 LED dot-matrix equalizer, echoing the dot-matrix spinner
+/// so Command Mode is visually distinct from standard dictation's continuous
+/// bars. Smoothly illuminates rows outward from the center line as `heights`
+/// rise above `BAR_BASE_HEIGHT`, and rests as a single center row while loading.
+pub fn dot_matrix_bars(heights: [f32; NUM_BARS], color: Hsla) -> impl IntoElement {
+    const ROWS: usize = 5;
+    const CENTER_ROW: isize = 2;
+    const DOT_SIZE: f32 = 2.5;
+    const GAP_X: f32 = 2.0;
+    const GAP_Y: f32 = 1.5;
+    const REST_OPACITY: f32 = 0.13;
+
+    let width = NUM_BARS as f32 * DOT_SIZE + (NUM_BARS - 1) as f32 * GAP_X;
+    let total_height = ROWS as f32 * DOT_SIZE + (ROWS - 1) as f32 * GAP_Y;
+
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale_factor = window.scale_factor();
+            let snap = |offset: f32| (offset * scale_factor + 0.5).floor() / scale_factor;
+            let top_offset = (bounds.size.height.as_f32() - total_height) / 2.;
+
+            for (col, height) in heights.into_iter().enumerate() {
+                for row in 0..ROWS {
+                    let dist = (row as isize - CENTER_ROW).abs();
+                    let opacity = match dist {
+                        0 => 1.0,
+                        1 => {
+                            let t = ((height - (BAR_BASE_HEIGHT + 0.5)) / 3.5).clamp(0.0, 1.0);
+                            REST_OPACITY + t * (0.85 - REST_OPACITY)
+                        }
+                        _ => {
+                            let t = ((height - (BAR_BASE_HEIGHT + 4.0)) / 4.0).clamp(0.0, 1.0);
+                            REST_OPACITY + t * (0.68 - REST_OPACITY)
+                        }
+                    };
+                    let origin = bounds.origin
+                        + point(
+                            px(snap(col as f32 * (DOT_SIZE + GAP_X))),
+                            px(snap(top_offset + row as f32 * (DOT_SIZE + GAP_Y))),
+                        );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(origin, size(px(DOT_SIZE), px(DOT_SIZE))),
+                            color.opacity(opacity),
+                        )
+                        .corner_radii(Corners::all(px(DOT_SIZE / 2.))),
+                    );
+                }
             }
         },
     )

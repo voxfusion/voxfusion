@@ -18,7 +18,7 @@ use crate::ui::apps_cache;
 use crate::ui::grid::{grid_overlay, grid_reset};
 use crate::ui::motion::Transitions as _;
 use crate::ui::onboarding::OnboardingWizard;
-use crate::ui::pages::{AboutPage, DictionaryPage, HomePage, StylePage};
+use crate::ui::pages::{AboutPage, CommandPage, DictionaryPage, HomePage, StylePage};
 use crate::ui::settings_modal::SettingsModal;
 use crate::ui::text::{TypeScale as _, text};
 use crate::ui::theme::{self, palette};
@@ -43,6 +43,7 @@ pub enum Route {
     About,
     Dictionary(SectionTab),
     Style(SectionTab),
+    Command,
 }
 
 impl Route {
@@ -57,6 +58,8 @@ impl Route {
             Route::Dictionary(tab(rest))
         } else if let Some(rest) = path.strip_prefix("/style") {
             Route::Style(tab(rest))
+        } else if path.starts_with("/command") {
+            Route::Command
         } else if path.starts_with("/about") {
             Route::About
         } else {
@@ -70,6 +73,7 @@ enum Page {
     About(Entity<AboutPage>),
     Dictionary(Entity<DictionaryPage>),
     Style(Entity<StylePage>),
+    Command(Entity<CommandPage>),
 }
 
 pub struct MainView {
@@ -225,6 +229,7 @@ impl MainView {
                         Page::Dictionary(cx.new(|cx| DictionaryPage::new(tab, window, cx)))
                     }
                     Route::Style(tab) => Page::Style(cx.new(|cx| StylePage::new(tab, window, cx))),
+                    Route::Command => Page::Command(cx.new(|cx| CommandPage::new(window, cx))),
                 });
                 self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
                 if self.settings_modal.is_none() && self.onboarding.is_none() {
@@ -385,6 +390,14 @@ impl MainView {
                         "/style",
                         matches!(route, Route::Style(_)),
                         cx,
+                    ))
+                    .child(self.render_nav_item(
+                        "04",
+                        "terminal",
+                        t_upper(cx, "sidebar.command"),
+                        "/command",
+                        route == Route::Command,
+                        cx,
                     )),
             )
             .children(self.update_notification.clone())
@@ -417,6 +430,7 @@ impl MainView {
             Page::About(page) => page.clone().into_any_element(),
             Page::Dictionary(page) => page.clone().into_any_element(),
             Page::Style(page) => page.clone().into_any_element(),
+            Page::Command(page) => page.clone().into_any_element(),
         });
 
         div()

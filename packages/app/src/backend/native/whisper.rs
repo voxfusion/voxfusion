@@ -351,6 +351,7 @@ pub fn transcribe_audio(
     domain: Option<&str>,
     fallback_style: &str,
     retain_recording: bool,
+    command_mode: bool,
 ) -> Result<TranscriptionResult, String> {
     // Declared before `_discard` so `_discard` runs first while `audio_path` is
     // still protected from a concurrent Clear History.
@@ -390,7 +391,13 @@ pub fn transcribe_audio(
 
     let (style_key, default_dict, app_dict, site_dict) = {
         let conn = db_state.conn.lock().map_err(|e| e.to_string())?;
-        let style_key = apps::resolve_style_key(&conn, bundle_id, domain, Some(fallback_style));
+        // Command Mode preserves custom vocabulary hints but bypasses dictation
+        // style overrides so spoken instructions reach the CLI verbatim.
+        let style_key = if command_mode {
+            apps::DEFAULT_STYLE_KEY.to_string()
+        } else {
+            apps::resolve_style_key(&conn, bundle_id, domain, Some(fallback_style))
+        };
         let (default_dict, app_dict, site_dict) = resolve_dictionary_parts(&conn, bundle_id, domain);
         (style_key, default_dict, app_dict, site_dict)
     };
@@ -436,7 +443,7 @@ pub fn transcribe_audio(
     };
 
     let mut cleanup_ms = 0u64;
-    if cleanup::is_enabled() && !text.trim().is_empty() {
+    if !command_mode && cleanup::is_enabled() && !text.trim().is_empty() {
         let language_ok = match detected_lang.as_deref() {
             Some(lang) => cleanup::supports_language(lang),
             None => cleanup::supports_script(&text),

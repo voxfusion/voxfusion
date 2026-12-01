@@ -5,6 +5,7 @@ mod apps;
 mod audio;
 mod browser;
 mod cleanup;
+mod command_cli;
 mod db;
 mod engine_worker;
 mod hotkeys;
@@ -22,14 +23,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::backend::{
-    AppDictionary, AppInstruction, AudioDevice, Backend, CommandResult, DictionaryWord,
-    EventSender, FrontmostApp, InstalledApp, ModelInfo, PermissionState, SiteDictionary, SiteStyle,
-    Transcription, TranscriptionCursor, TranscriptionPage, TranscriptionResult,
+    AppDictionary, AppInstruction, AudioDevice, Backend, CommandContext, CommandExecutionResult,
+    CommandPasteOutcome, CommandProviderInfo, CommandResult, DictionaryWord, EventSender,
+    FrontmostApp, InstalledApp, ModelInfo, PermissionState, SiteDictionary, SiteStyle,
+    TargetIdentity, Transcription, TranscriptionCursor, TranscriptionPage, TranscriptionResult,
 };
 
 pub use cleanup::{
     begin_shutdown as shutdown_cleanup_worker, os_supported as cleanup_os_supported,
 };
+pub use command_cli::begin_shutdown as shutdown_command_clis;
 pub use engine_worker::{
     evict as evict_engine_worker, run_if_asked as run_engine_worker_if_asked,
 };
@@ -182,6 +185,7 @@ impl Backend for NativeBackend {
         domain: Option<String>,
         fallback_style: String,
         retain_recording: bool,
+        command_mode: bool,
     ) -> CommandResult<TranscriptionResult> {
         whisper::transcribe_audio(
             &self.db,
@@ -192,6 +196,7 @@ impl Backend for NativeBackend {
             domain.as_deref(),
             &fallback_style,
             retain_recording,
+            command_mode,
         )
     }
 
@@ -203,6 +208,7 @@ impl Backend for NativeBackend {
         audio::begin_shutdown();
         engine_worker::begin_shutdown();
         cleanup::begin_shutdown();
+        command_cli::begin_shutdown();
     }
 
     fn warm_active_model(&self) {
@@ -426,5 +432,62 @@ impl Backend for NativeBackend {
 
     fn unregister_shortcut(&self, shortcut: &str) -> CommandResult<()> {
         self.shortcuts.unregister(shortcut)
+    }
+
+    fn list_command_providers(&self) -> CommandResult<Vec<CommandProviderInfo>> {
+        Ok(command_cli::list_providers())
+    }
+
+    fn warm_command_provider(&self, provider_id: Option<String>) {
+        command_cli::warm_provider(provider_id.as_deref());
+    }
+
+    fn cancel_command(&self) {
+        command_cli::cancel_active_commands();
+    }
+
+    fn capture_command_context(&self) -> CommandResult<CommandContext> {
+        text::capture_command_context()
+    }
+
+    fn capture_command_screen_context(
+        &self,
+        expected_target: &TargetIdentity,
+        selected_text: Option<&str>,
+    ) -> CommandResult<Option<String>> {
+        text::capture_command_screen_context(expected_target, selected_text)
+    }
+
+    fn paste_command_output(
+        &self,
+        text: &str,
+        expected_target: &TargetIdentity,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> CommandResult<CommandPasteOutcome> {
+        text::paste_command_output(text, expected_target, &cancel)
+    }
+
+    fn run_command(
+        &self,
+        provider_id: Option<String>,
+        provider_configs: std::collections::BTreeMap<String, crate::backend::CommandProviderConfig>,
+        instruction: String,
+        selected_text: Option<String>,
+        screen_context: Option<String>,
+        app_name: Option<String>,
+        domain: Option<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> CommandResult<CommandExecutionResult> {
+        command_cli::run_command(
+            provider_id.as_deref(),
+            &provider_configs,
+            &instruction,
+            selected_text.as_deref(),
+            screen_context.as_deref(),
+            app_name.as_deref(),
+            domain.as_deref(),
+            Some(&self.events),
+            cancel,
+        )
     }
 }
