@@ -1,4 +1,5 @@
 ---
+import CommandMode from "../components/CommandMode.astro";
 import Faq from "../components/Faq.astro";
 import FeatureGrid from "../components/FeatureGrid.astro";
 import { faqItems } from "../data/faq";
@@ -54,6 +55,10 @@ const githubHref = "https://github.com/voxfusion/voxfusion";
 
 		<section id="features" class="section">
 			<FeatureGrid lang={lang} />
+		</section>
+
+		<section id="command" class="section">
+			<CommandMode lang={lang} />
 		</section>
 
 		<section id="faq" class="section">
@@ -241,6 +246,10 @@ const githubHref = "https://github.com/voxfusion/voxfusion";
 		padding-top: 96px;
 	}
 
+	#command {
+		padding-top: 136px;
+	}
+
 	#faq {
 		padding-top: 144px;
 		padding-bottom: 168px;
@@ -255,6 +264,9 @@ const githubHref = "https://github.com/voxfusion/voxfusion";
 	@media (max-width: 800px) {
 		.section {
 			padding-top: 72px;
+		}
+		#command {
+			padding-top: 96px;
 		}
 		#faq {
 			padding-top: 104px;
@@ -278,6 +290,9 @@ const githubHref = "https://github.com/voxfusion/voxfusion";
 		}
 		.section {
 			padding-top: 64px;
+		}
+		#command {
+			padding-top: 84px;
 		}
 		#faq {
 			padding-top: 88px;
