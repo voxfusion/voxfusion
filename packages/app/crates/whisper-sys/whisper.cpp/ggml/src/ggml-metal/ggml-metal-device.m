@@ -11,6 +11,7 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <time.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -1490,9 +1491,23 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
 
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
     id<MTLSharedEvent> event = ev->obj;
-    const bool res = [event waitUntilSignaledValue:atomic_load_explicit(&ev->value, memory_order_relaxed) timeoutMS:60000];
-    if (!res) {
-        GGML_ABORT("%s: failed to wait for event\n", __func__);
+    const uint64_t target = atomic_load_explicit(&ev->value, memory_order_relaxed);
+    if (@available(macOS 12.0, iOS 15.0, *)) {
+        const bool res = [event waitUntilSignaledValue:target timeoutMS:60000];
+        if (!res) {
+            GGML_ABORT("%s: failed to wait for event\n", __func__);
+        }
+    } else {
+        // MTLSharedEvent.waitUntilSignaledValue:timeoutMS: requires macOS 12.0+.
+        // Poll signaledValue (macOS 10.14+) on macOS 11 with the same 60 s timeout.
+        const int64_t t_start = ggml_time_us();
+        while (event.signaledValue < target) {
+            if (ggml_time_us() - t_start > 60LL * 1000 * 1000) {
+                GGML_ABORT("%s: failed to wait for event\n", __func__);
+            }
+            struct timespec ts = { 0, 100000 }; // 100 us
+            nanosleep(&ts, NULL);
+        }
     }
 
     GGML_UNUSED(dev);
@@ -2374,7 +2389,7 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
             [encoder fillBuffer:bid_dst.metal
-                          range:NSMakeRange(bid_dst.offs, bid_dst.offs + size)
+                          range:NSMakeRange(bid_dst.offs, size)
                           value:value];
 
             [encoder endEncoding];

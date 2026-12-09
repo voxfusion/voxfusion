@@ -79,7 +79,9 @@ fn open_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
 fn open_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
     let ctx_params = WhisperContextParameters {
         use_gpu: cfg!(target_os = "macos"),
-        flash_attn: cfg!(target_os = "macos"),
+        // Metal Flash Attention requires Apple Silicon simdgroup matrix ops;
+        // keep it off on Intel Macs and CPU builds so attention stays on SGEMM.
+        flash_attn: cfg!(all(target_os = "macos", target_arch = "aarch64")),
     };
     WhisperContext::new_with_params(model_path, ctx_params)
         .map_err(|e| format!("Failed to load model: {}", e))

@@ -41,9 +41,23 @@ Upstream: `ggml-org/whisper.cpp` tag `v1.9.6` (pruned to `CMakeLists.txt`, `cmak
    `ggml_log_set` and `whisper_log_set` once via `std::call_once` before any
    model or state creation.
 
-## Patches applied to `ggml/src/{ggml-blas,ggml-cpu}/CMakeLists.txt`
+6. **Caller-owned state preservation on beam KV-cache OOM (`whisper_full_with_state`)**:
+   Removed `whisper_free_state(state)` on the `-7` KV-cache reallocation error
+   path (resetting `state->kv_self_n_dec = 0`, nulling `kv_cache.{buffer,k,v}`
+   in `whisper_kv_cache_free`, and freeing `ctx` on OOM) so Rust's
+   `WhisperState` destructor cannot double-free `state` or `kv_self.buffer`,
+   and skipped `NaN` logits in `whisper_sample_token_topk`.
 
-6. **macOS 11.0 Accelerate ABI compatibility**:
+## Patches applied to `ggml/src/{ggml-blas,ggml-cpu}/CMakeLists.txt` & `ggml/src/ggml-metal/ggml-metal-device.m`
+
+7. **macOS 11.0 Accelerate ABI compatibility**:
    Dropped `ACCELERATE_NEW_LAPACK` and `ACCELERATE_LAPACK_ILP64` so the Apple
    Accelerate BLAS backend links against legacy `cblas_sgemm` instead of
    macOS 13.3+ `cblas_sgemm$NEWLAPACK$ILP64`.
+
+8. **macOS 11.0 Metal event sync & discrete-GPU `fillBuffer` range fix**:
+   Guarded `[MTLSharedEvent waitUntilSignaledValue:timeoutMS:]` (macOS 12.0+)
+   with `@available(macOS 12.0, iOS 15.0, *)` and a macOS 11 `signaledValue`
+   polling fallback in `ggml_metal_device_event_synchronize`, and fixed the
+   upstream `fillBuffer` length bug (`NSMakeRange(bid_dst.offs, size)`) on
+   non-shared discrete-GPU buffers.

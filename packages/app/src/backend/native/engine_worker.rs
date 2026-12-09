@@ -1162,9 +1162,17 @@ fn handle_warm(
             };
             let infer_ms = if !warm {
                 let t0 = Instant::now();
-                if let LoadedBackend::Whisper { state, .. } = loaded {
+                let warmup_res = if let LoadedBackend::Whisper { state, .. } = loaded {
                     let silence = vec![0.0f32; 16000];
-                    let _ = whisper::run_whisper_warmup(state, &silence, threads);
+                    whisper::run_whisper_warmup(state, &silence, threads)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = warmup_res {
+                    // Drop the backend so a latched Metal error state cannot
+                    // poison subsequent dictations.
+                    *loaded = LoadedBackend::None;
+                    return err_resp(err);
                 }
                 t0.elapsed().as_millis() as u64
             } else {
@@ -1383,7 +1391,12 @@ fn handle_whisper(
             load_ms,
             infer_ms: t0.elapsed().as_millis() as u64,
         },
-        Err(e) => err_resp(e),
+        Err(e) => {
+            // Reset the loaded backend on failure: ggml-metal latches
+            // `ctx->has_error` after any command-buffer error until recreated.
+            *loaded = LoadedBackend::None;
+            err_resp(e)
+        }
     }
 }
 

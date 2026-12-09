@@ -66,13 +66,17 @@ fn main() {
         config.define("GGML_BLAS", "OFF");
     }
 
-    // Forward explicit WHISPER_*, GGML_*, and CMAKE_* environment overrides
-    // (such as portable AVX2 flags in Windows CI / bundle-windows.ps1).
+    // Forward explicit WHISPER_* / GGML_* overrides and allowlisted CMake
+    // compiler flag overrides (used by Windows CI / bundle-windows.ps1).
     for (key, value) in env::vars() {
-        if key.starts_with("WHISPER_")
-            || key.starts_with("GGML_")
-            || key.starts_with("CMAKE_")
-        {
+        let allowed_cmake = matches!(
+            key.as_str(),
+            "CMAKE_C_FLAGS_RELEASE"
+                | "CMAKE_CXX_FLAGS_RELEASE"
+                | "CMAKE_C_FLAGS_RELWITHDEBINFO"
+                | "CMAKE_CXX_FLAGS_RELWITHDEBINFO"
+        );
+        if key.starts_with("WHISPER_") || key.starts_with("GGML_") || allowed_cmake {
             println!("cargo:rerun-if-env-changed={key}");
             config.define(&key, &value);
         }
@@ -89,9 +93,9 @@ fn main() {
     println!("cargo:rustc-link-lib=static=ggml-cpu");
     if target_os == "macos" {
         println!("cargo:rustc-link-lib=static=ggml-blas");
-    }
-    if metal_enabled {
-        println!("cargo:rustc-link-lib=static=ggml-metal");
+        if metal_enabled {
+            println!("cargo:rustc-link-lib=static=ggml-metal");
+        }
     }
     println!("cargo:rustc-link-lib=static=ggml-base");
 

@@ -1010,6 +1010,7 @@ static bool whisper_kv_cache_init(
     cache.buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (!cache.buffer) {
         WHISPER_LOG_ERROR("%s: failed to allocate memory for the kv cache\n", __func__);
+        ggml_free(ctx);
         return false;
     }
 
@@ -1022,6 +1023,9 @@ static bool whisper_kv_cache_init(
 
 static void whisper_kv_cache_free(struct whisper_kv_cache & cache) {
     ggml_backend_buffer_free(cache.buffer);
+    cache.buffer = nullptr;
+    cache.k = nullptr;
+    cache.v = nullptr;
 }
 
 static bool whisper_kv_cache_find_slot(
@@ -2144,9 +2148,8 @@ static ggml_tensor * whisper_ensure_enc_pad_mask(whisper_state & wstate, int n_c
         }
     }
     ggml_backend_tensor_set(wstate.enc_pad_mask, host_mask.data(), 0, host_mask.size() * sizeof(ggml_fp16_t));
-    // Zero kv_pad tail so masked padding entries never hold NaNs.
-    ggml_backend_tensor_memset(wstate.kv_pad.k, 0, 0, ggml_nbytes(wstate.kv_pad.k));
-    ggml_backend_tensor_memset(wstate.kv_pad.v, 0, 0, ggml_nbytes(wstate.kv_pad.v));
+    // Zero kv_pad so masked padding entries never hold NaNs.
+    ggml_backend_buffer_clear(wstate.kv_pad.buffer, 0);
     wstate.enc_pad_mask_n_ctx = n_ctx;
     return wstate.enc_pad_mask;
 }
@@ -6877,6 +6880,9 @@ static std::vector<whisper_token_data> whisper_sample_token_topk(
         int count = 0;
         int worst_idx = 0;
         for (int i = 0; i < n_logits; ++i) {
+            if (std::isnan(logits[i])) {
+                continue;
+            }
             const std::pair<float, int> cand = { logits[i], i };
             if (count < top_k) {
                 buf[count++] = cand;
@@ -7492,7 +7498,7 @@ int whisper_full_with_state(
                                 ctx->model.hparams.n_text_layer,
                                 GGML_PAD(ctx->model.hparams.n_text_ctx, 256)*factor)) {
                         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
-                        whisper_free_state(state);
+                        state->kv_self_n_dec = 0;
                         return -7;
                     }
 
