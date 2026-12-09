@@ -48,7 +48,7 @@ url = "2"
 toml = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-whisper-rs = { version = "0.16", features = ["metal"] }
+whisper-sys = { path = "crates/whisper-sys", features = ["metal"] }
 tray-icon = { version = "0.21", default-features = false }
 png = "0.17"
 core-foundation = "0.10"
@@ -96,7 +96,7 @@ enigo = "0.2"
 icns = "0.3"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-whisper-rs = { version = "0.16" }
+whisper-sys = { path = "crates/whisper-sys" }
 
 # Dependencies get line tables only, so backtraces still show file and line
 # without making every debug build several GB.
