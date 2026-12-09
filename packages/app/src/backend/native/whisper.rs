@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-};
+use whisper_sys::{TranscribeOptions, WhisperContext, WhisperContextParameters, WhisperState};
 
 use super::db::DbState;
 use super::{apps, audio, cleanup, engine_worker, models, parakeet, sites};
@@ -56,10 +54,12 @@ fn ensure_supported_windows_cpu() -> Result<(), String> {
 fn open_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
     ensure_supported_windows_cpu()?;
 
-    let mut ctx_params = WhisperContextParameters::default();
-    // CPU builds run significantly faster through standard SGEMM attention
-    // than CPU Flash Attention.
-    ctx_params.flash_attn(false);
+    let ctx_params = WhisperContextParameters {
+        use_gpu: false,
+        // CPU builds run significantly faster through standard SGEMM attention
+        // than CPU Flash Attention.
+        flash_attn: false,
+    };
 
     // MinGW's narrow `std::ifstream` inside whisper.cpp uses the active ANSI
     // codepage rather than UTF-8, so non-ASCII profile paths fail to open by
@@ -77,9 +77,10 @@ fn open_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
 
 #[cfg(not(target_os = "windows"))]
 fn open_whisper_context(model_path: &Path) -> Result<WhisperContext, String> {
-    let mut ctx_params = WhisperContextParameters::default();
-    // whisper-rs disables Flash Attention by default, so enable it explicitly.
-    ctx_params.flash_attn(true);
+    let ctx_params = WhisperContextParameters {
+        use_gpu: cfg!(target_os = "macos"),
+        flash_attn: cfg!(target_os = "macos"),
+    };
     WhisperContext::new_with_params(model_path, ctx_params)
         .map_err(|e| format!("Failed to load model: {}", e))
 }
@@ -112,9 +113,18 @@ fn cap_prompt_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-/// Keep beam size 8 for Whisper accuracy (homophones, accents, dictionary words).
+/// OpenAI Whisper's standard beam width (5) with deterministic top-k search
+/// preserves accuracy across homophones, accents, and dictionary terms while
+/// cutting decoder compute vs beam 8.
 #[cfg(not(target_os = "windows"))]
-const WHISPER_BEAM_SIZE: i32 = 8;
+const WHISPER_BEAM_SIZE: i32 = 5;
+
+/// Single Whisper encoder window length at 16 kHz (30 seconds). Recordings up
+/// to one window use `no_timestamps = true` (best short-clip punctuation and
+/// multilingual accuracy); longer recordings enable timestamps so chunk
+/// boundaries align to natural speech pauses instead of slicing mid-word at
+/// fixed 30 s intervals.
+const SINGLE_CHUNK_SAMPLES: usize = 30 * 16_000;
 
 /// Conservative silence gate (~-54 dBFS peak AND ~-68 dBFS RMS): strictly below
 /// quiet human speech, but catches accidental silent taps where Whisper would
@@ -553,14 +563,10 @@ fn resolve_dictionary(
     )
 }
 
-pub(super) fn load_whisper_context(
-    model_path: &Path,
-) -> Result<(WhisperContext, WhisperState), String> {
+pub(super) fn load_whisper_state(model_path: &Path) -> Result<WhisperState, String> {
     let ctx = open_whisper_context(model_path)?;
-    let state = ctx
-        .create_state()
-        .map_err(|e| format!("Failed to create state: {}", e))?;
-    Ok((ctx, state))
+    ctx.create_state()
+        .map_err(|e| format!("Failed to create state: {}", e))
 }
 
 /// Runs a short silent pass to compile and cache Metal shader pipelines before
@@ -570,28 +576,25 @@ pub(super) fn run_whisper_warmup(
     silence: &[f32],
     thread_count: i32,
 ) -> Result<(), String> {
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_n_threads(thread_count);
-    params.set_no_context(true);
-    params.set_no_timestamps(true);
-    params.set_print_progress(false);
-    params.set_print_special(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    params.set_suppress_nst(true);
-    params.set_temperature(0.0);
-    params.set_temperature_inc(0.0);
-    params.set_translate(false);
-    params.set_language(Some(apps::DEFAULT_LOCALE));
     state
-        .full(params, silence)
+        .transcribe(
+            silence,
+            TranscribeOptions {
+                n_threads: thread_count,
+                beam_size: 1,
+                no_timestamps: true,
+                language: Some(apps::DEFAULT_LOCALE),
+                initial_prompt: None,
+                reuse_mel: false,
+            },
+        )
         .map_err(|e| format!("Whisper warmup failed: {e}"))?;
     Ok(())
 }
 
-/// Runs Whisper transcription on an already-loaded `WhisperState` with full
-/// beam-8 accuracy on macOS/Linux (and greedy on Windows CPU) plus localized
-/// style and dictionary prompts.
+/// Runs Whisper transcription on an already-loaded `WhisperState` with
+/// single-encode reuse, beam-5 deterministic search on macOS/Linux (greedy on
+/// Windows CPU), hybrid timestamps for >30 s audio, and localized style/dictionary prompts.
 pub(super) fn run_whisper_with_state(
     state: &mut WhisperState,
     audio_data: &[f32],
@@ -600,77 +603,52 @@ pub(super) fn run_whisper_with_state(
     thread_count: i32,
 ) -> Result<(String, Option<String>), String> {
     // Only run an explicit pre-pass language detect when a non-default style
-    // needs the detected language to pick its localized style prompt. For the
-    // default (neutral) style, `style_prompt_text` is always empty, so let
-    // `state.full` handle auto-detection without an extra Rust-side mel pass.
-    let (detected_lang, style_text) = if style_key != apps::DEFAULT_STYLE_KEY {
-        state
-            .pcm_to_mel(audio_data, thread_count as usize)
-            .map_err(|e| format!("Failed to compute mel: {:?}", e))?;
-        let lang = match state.lang_detect(0, thread_count as usize) {
-            Ok((lang_id, _probs)) => whisper_rs::get_lang_str(lang_id)
-                .unwrap_or(apps::DEFAULT_LOCALE)
-                .to_string(),
+    // needs the detected language to pick its localized style prompt. When it
+    // succeeds, `reuse_mel = true` reuses both the mel spectrogram and the
+    // cached chunk-0 encoder output so we still run the 32-layer encoder once.
+    let (detected_lang, style_text, reuse_mel) = if style_key != apps::DEFAULT_STYLE_KEY {
+        match state.detect_lang(audio_data, thread_count) {
+            Ok(lang_id) => {
+                let lang = whisper_sys::get_lang_str(lang_id)
+                    .unwrap_or(apps::DEFAULT_LOCALE)
+                    .to_string();
+                let style_text = apps::style_prompt_text(style_key, &lang);
+                (Some(lang), style_text, true)
+            }
             Err(e) => {
                 eprintln!("[whisper] lang_detect failed: {:?}", e);
-                apps::DEFAULT_LOCALE.to_string()
+                let style_text = apps::style_prompt_text(style_key, apps::DEFAULT_LOCALE);
+                (Some(apps::DEFAULT_LOCALE.to_string()), style_text, false)
             }
-        };
-        let style_text = apps::style_prompt_text(style_key, &lang);
-        (Some(lang), style_text)
+        }
     } else {
-        (None, "")
+        (None, "", false)
     };
 
     let composed_prompt = compose_prompt(style_text, dictionary);
+    let capped_prompt = composed_prompt.as_deref().map(|p| cap_prompt_chars(p, 700));
 
     #[cfg(not(target_os = "windows"))]
-    let strategy = SamplingStrategy::BeamSearch {
-        beam_size: WHISPER_BEAM_SIZE,
-        patience: -1.0,
-    };
+    let beam_size = WHISPER_BEAM_SIZE;
     #[cfg(target_os = "windows")]
-    let strategy = SamplingStrategy::Greedy { best_of: 1 };
+    let beam_size = 1;
 
-    let mut params = FullParams::new(strategy);
-    params.set_n_threads(thread_count);
-    params.set_no_context(true);
-    params.set_no_timestamps(true);
-    params.set_print_progress(false);
-    params.set_print_special(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    params.set_suppress_nst(true);
-    params.set_temperature(0.0);
-    params.set_temperature_inc(0.0);
-    params.set_translate(false);
-    params.set_language(detected_lang.as_deref());
-
-    let capped_prompt = composed_prompt.as_deref().map(|p| cap_prompt_chars(p, 700));
-    if let Some(ref p) = capped_prompt {
-        params.set_initial_prompt(p);
-    }
-
-    state
-        .full(params, audio_data)
+    let output = state
+        .transcribe(
+            audio_data,
+            TranscribeOptions {
+                n_threads: thread_count,
+                beam_size,
+                no_timestamps: audio_data.len() <= SINGLE_CHUNK_SAMPLES,
+                language: detected_lang.as_deref(),
+                initial_prompt: capped_prompt.as_deref(),
+                reuse_mel,
+            },
+        )
         .map_err(|e| format!("Transcription failed: {}", e))?;
 
-    let final_lang = detected_lang.or_else(|| {
-        whisper_rs::get_lang_str(state.full_lang_id_from_state()).map(str::to_string)
-    });
-
-    let num_segments = state.full_n_segments();
-    let mut text = String::new();
-    for i in 0..num_segments {
-        if let Some(segment) = state.get_segment(i) {
-            let segment_text = segment
-                .to_str_lossy()
-                .map_err(|e| format!("Failed to get segment: {}", e))?;
-            text.push_str(&segment_text);
-        }
-    }
-
-    Ok((text.trim().to_string(), final_lang))
+    let final_lang = detected_lang.or(output.detected_lang);
+    Ok((output.text, final_lang))
 }
 
 fn transcribe_whisper(
@@ -720,7 +698,7 @@ fn transcribe_whisper(
     #[cfg(not(target_os = "windows"))]
     {
         let t_load = Instant::now();
-        let (_ctx, mut state) = load_whisper_context(model_path)?;
+        let mut state = load_whisper_state(model_path)?;
         let load_ms = t_load.elapsed().as_millis() as u64;
         let t_infer = Instant::now();
         let (text, lang) =

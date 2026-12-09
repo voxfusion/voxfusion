@@ -10,8 +10,8 @@
 //!    on idle, memory pressure, sleep, model switch, or model removal hands
 //!    every page back to the OS immediately.
 //! 2. **Zero `ggml` symbol clashes:** a Parakeet worker only `dlopen`s
-//!    `libcrispasr.1.dylib` and never touches `whisper-rs`, while a Whisper
-//!    worker only uses `whisper-rs` and never loads `libcrispasr`.
+//!    `libcrispasr.1.dylib` and never touches `whisper-sys`, while a Whisper
+//!    worker only uses `whisper-sys` and never loads `libcrispasr`.
 //! 3. **Crash & security isolation:** communicates over private stdin/stdout
 //!    pipes (no localhost port), exits immediately on parent EOF (never
 //!    orphaned), and transparently respawns if a backend aborts.
@@ -767,7 +767,7 @@ pub fn transcribe_qwen3(
 
 /// Transcribes 16 kHz mono PCM via the warm Whisper worker.
 /// Returns `Ok(None)` inside test harnesses where spawning `current_exe()`
-/// cannot enter `app::run()` (caller runs in-process `whisper-rs`).
+/// cannot enter `app::run()` (caller runs in-process `whisper-sys`).
 pub fn transcribe_whisper(
     model_path: &Path,
     samples: &[f32],
@@ -1002,10 +1002,7 @@ enum LoadedBackend {
     },
     Whisper {
         model_path: String,
-        /// Keeps the underlying `WhisperContext` alive for as long as `state`
-        /// borrows its weights.
-        _ctx: whisper_rs::WhisperContext,
-        state: whisper_rs::WhisperState,
+        state: whisper_sys::WhisperState,
     },
 }
 
@@ -1351,11 +1348,10 @@ fn ensure_whisper(loaded: &mut LoadedBackend, model_path: &str) -> Result<(bool,
     }
     *loaded = LoadedBackend::None;
     let t0 = Instant::now();
-    let (ctx, state) = whisper::load_whisper_context(Path::new(model_path))?;
+    let state = whisper::load_whisper_state(Path::new(model_path))?;
     let load_ms = t0.elapsed().as_millis() as u64;
     *loaded = LoadedBackend::Whisper {
         model_path: model_path.to_string(),
-        _ctx: ctx,
         state,
     };
     Ok((false, load_ms))

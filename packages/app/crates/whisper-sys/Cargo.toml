@@ -1,0 +1,13 @@
+[package]
+name = "whisper-sys"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Bundled whisper.cpp v1.9.6 FFI bindings for VoxFusion"
+
+[features]
+default = []
+metal = []
+
+[build-dependencies]
+cmake = "0.1"

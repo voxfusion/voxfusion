@@ -57,12 +57,12 @@ function Get-WhisperCaches {
     # Cargo 1.100+ stores build script outputs under build/<crate>/<hash>/out;
     # older Cargo versions use build/<crate>-<hash>/out.
     $candidates = @()
-    $nestedDir = Join-Path $BuildRoot "whisper-rs-sys"
+    $nestedDir = Join-Path $BuildRoot "whisper-sys"
     if (Test-Path $nestedDir) {
         $candidates += Get-ChildItem -Path $nestedDir -Directory -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName "out\build\CMakeCache.txt" }
     }
-    $candidates += Get-ChildItem -Path $BuildRoot -Directory -Filter "whisper-rs-sys-*" -ErrorAction SilentlyContinue |
+    $candidates += Get-ChildItem -Path $BuildRoot -Directory -Filter "whisper-sys-*" -ErrorAction SilentlyContinue |
         ForEach-Object { Join-Path $_.FullName "out\build\CMakeCache.txt" }
     return @($candidates | Where-Object { Test-Path $_ })
 }
@@ -129,21 +129,20 @@ try {
     # cmake-rs overrides CMAKE_{C,CXX}_FLAGS_RELEASE on the Visual Studio
     # generator while stripping all /O* flags, which silently compiles
     # whisper.cpp / ggml at /Od (unoptimized, ~30x slower). Define the release
-    # flags explicitly so whisper-rs-sys passes them straight to CMake.
+    # flags explicitly so whisper-sys passes them straight to CMake.
     $env:CMAKE_C_FLAGS_RELEASE = "/nologo /MD /O2 /Ob2 /Oi /Ot /DNDEBUG /utf-8"
     $env:CMAKE_CXX_FLAGS_RELEASE = "/nologo /MD /O2 /Ob2 /Oi /Ot /DNDEBUG /EHsc /utf-8"
     $env:CMAKE_C_FLAGS_RELWITHDEBINFO = "/nologo /MD /O2 /Ob2 /Oi /Ot /Zi /DNDEBUG /utf-8"
     $env:CMAKE_CXX_FLAGS_RELWITHDEBINFO = "/nologo /MD /O2 /Ob2 /Oi /Ot /Zi /DNDEBUG /EHsc /utf-8"
 
-    # whisper-rs-sys's build.rs does not emit cargo:rerun-if-env-changed for
-    # GGML_* or CMAKE_* flags, so drop any stale cached whisper-rs-sys build
-    # that does not match the required portable AVX2 + /O2 flags (including
-    # legacy pre-1.100 flat build dirs that `cargo clean -p` leaves behind).
+    # Drop any stale cached whisper-sys build that does not match the required
+    # portable AVX2 + /O2 flags (including legacy pre-1.100 flat build dirs
+    # that `cargo clean -p` leaves behind).
     $WhisperBuildRoot = Join-Path (Join-Path $TargetBuildDir $Profile) "build"
     $ExistingCaches = Get-WhisperCaches $WhisperBuildRoot
     $StaleCaches = @($ExistingCaches | Where-Object { -not (Test-WhisperCacheValid $_ -DebugMode:$DebugBuild) })
     if ($StaleCaches.Count -gt 0) {
-        Write-Host "Cleaning stale whisper-rs-sys cache..."
+        Write-Host "Cleaning stale whisper-sys cache..."
         foreach ($staleCache in $StaleCaches) {
             # CMakeCache.txt sits at <entry>/out/build/CMakeCache.txt
             $entryDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $staleCache))
@@ -151,7 +150,7 @@ try {
                 Remove-Item -Recurse -Force $entryDir
             }
         }
-        $CleanArgs = @("clean", "-p", "whisper-rs-sys", "--target", $OutTarget)
+        $CleanArgs = @("clean", "-p", "whisper-sys", "--target", $OutTarget)
         if (-not $DebugBuild) { $CleanArgs += "--release" }
         & cargo @CleanArgs
     }
@@ -162,11 +161,11 @@ try {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
 
-    # Verify the compiled whisper-rs-sys CMakeCache exists and matches every
+    # Verify the compiled whisper-sys CMakeCache exists and matches every
     # required portable AVX2 + MSVC /O2 flag before packaging.
     $WhisperCaches = Get-WhisperCaches $WhisperBuildRoot
     if ($WhisperCaches.Count -eq 0) {
-        throw "No whisper-rs-sys CMakeCache.txt found under ${WhisperBuildRoot}; refusing to package unverified Whisper build."
+        throw "No whisper-sys CMakeCache.txt found under ${WhisperBuildRoot}; refusing to package unverified Whisper build."
     }
     foreach ($cache in $WhisperCaches) {
         if (-not (Test-WhisperCacheValid $cache -DebugMode:$DebugBuild)) {
