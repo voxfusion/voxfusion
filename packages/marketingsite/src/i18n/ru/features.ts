@@ -15,12 +15,12 @@ export const features = {
 		"Dictation audio and text stay on your device, and you can turn off history saving at any time. Usage analytics respect DO_NOT_TRACK and never include what you speak.",
 	"command.label": "Command Mode",
 	"command.lead":
-		"Press Ctrl+Shift+Space to rewrite selected text or draft a reply from any app, using the local AI CLI already signed in on your machine.",
+		"Press Ctrl+Shift+Space to open Command Mode. Ask it to rewrite a selection or draft a reply using your AI provider.",
 	"command.window.alt":
 		"The VoxFusion Command page with Claude Code selected as the CLI provider, showing model, reasoning effort, and speed controls.",
 	"command.cli.label": "Your CLI",
 	"command.cli.text":
-		"Works with Claude Code, Codex CLI, and Antigravity CLI through your existing login. No API keys in VoxFusion and no cloud proxy.",
+		"Use your existing Claude Code, Codex CLI or Antigravity CLI login. The CLI sends text to its provider. Your audio stays on your device.",
 	"command.isolated.label": "Text only",
 	"command.isolated.text":
 		"Speech recognition still runs locally. VoxFusion disables tools, hooks, and MCP so the CLI returns plain text only.",
