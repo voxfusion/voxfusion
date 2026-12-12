@@ -1,0 +1,51 @@
+---
+/**
+ * Bare document for the landing page: head (Seo, favicon, theme color,
+ * preloaded fonts) and Umami, without the shared nav, footer and dark base
+ * styles of BaseLayout, so the homepage can carry its own design.
+ * Fonts are self-hosted; pass their woff2 URLs in `preloadFonts`.
+ */
+import Seo from "../components/Seo.astro";
+import Umami from "../components/Umami.astro";
+import { defaultLang, type languages } from "../i18n/utils";
+
+interface Props {
+	title: string;
+	description: string;
+	lang?: keyof typeof languages;
+	schema?: Record<string, unknown>;
+	themeColor: string;
+	colorScheme?: "light" | "dark";
+	preloadFonts?: string[];
+	bodyClass?: string;
+}
+
+const {
+	title,
+	description,
+	lang = defaultLang,
+	schema,
+	themeColor,
+	colorScheme = "dark",
+	preloadFonts = [],
+	bodyClass,
+} = Astro.props;
+---
+
+<!doctype html>
+<html lang={lang} style={`color-scheme: ${colorScheme}`}>
+<head>
+	<meta charset="UTF-8" />
+	<Seo title={title} description={description} lang={lang} schema={schema} />
+	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+	<meta name="theme-color" content={themeColor} />
+	<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+	{preloadFonts.map((href) => <link rel="preload" href={href} as="font" type="font/woff2" crossorigin />)}
+	<meta name="mailru-domain" content="a5ieqZ6Dkv267Psx" />
+	<title>{title}</title>
+</head>
+<body class={bodyClass}>
+	<slot />
+	<Umami />
+</body>
+</html>
