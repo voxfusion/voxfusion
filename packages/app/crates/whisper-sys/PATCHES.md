@@ -61,3 +61,49 @@ Upstream: `ggml-org/whisper.cpp` tag `v1.9.6` (pruned to `CMakeLists.txt`, `cmak
    polling fallback in `ggml_metal_device_event_synchronize`, and fixed the
    upstream `fillBuffer` length bug (`NSMakeRange(bid_dst.offs, size)`) on
    non-shared discrete-GPU buffers.
+
+## Custom Apple Silicon Metal 4 Encoder & Metal Decoder (`whisper.cpp/src/metal4/`)
+
+9. **Metal 4 hybrid INT8/F16 Whisper encoder (`metal4/whisper-metal4.{h,mm}`)**:
+   Scoped to Whisper Large v3 Turbo (`128` mels, `32` enc / `4` dec layers,
+   `1280×20`), activating at runtime on macOS 26+ Apple Silicon GPUs that
+   support `MTLGPUFamilyMetal4` (`5002`) **and** pass the M5+/A19+ hardware
+   tensor-accelerator gate (matching `ggml-metal-device.m`, overridable via
+   `GGML_METAL_TENSOR_ENABLE`), using `MTLLanguageVersion4_0` numeric constants
+   so binaries built on Xcode 15/16 (`MACOSX_DEPLOYMENT_TARGET=11.0`) compile
+   without macOS 26 SDK dependencies and still engage Metal 4 at runtime.
+   Replaces the 32-layer ggml encoder graph with a single command buffer:
+   zero-im2col 3-tap Conv2, barrier-free 1-simdgroup register LayerNorm/quant
+   for `D == 1280`, fused INT8 QKV -> head-contiguous `[n_head, n_ctx_pad, 64]`
+   F16 tensors, custom `BQ=64, BC=192, NSG=8` `mpp::tensor_ops::matmul2d` Flash
+   Attention, INT8 OutProj & FFN0, F16 FFN1 (preserving GELU outlier channels,
+   notably Whisper v3 Turbo layer 20 where activation crest factor spikes to
+   ~150×), and zero-copy head-contiguous Cross-KV projection straight into the
+   Metal decoder's GPU buffers. Cuts 32-layer Turbo encode from ~295 ms to
+   ~118 ms (~2.5× faster).
+
+10. **Standard Metal 2.2+ Q6_0 `half4`-SIMD decoder + GPU Top-K (`metal4/whisper-metal-dec.{h,mm}`)**:
+    Scoped to Whisper Large v3 Turbo on all Apple Silicon Macs (M1–M6,
+    macOS 11.0+, MSL 2.3 clean) with a `dec_xpose_cross_f16` handoff from ggml
+    `kv_cross` whenever the Metal 4 encoder is inactive (e.g. M1–M4 or macOS < 26).
+    Uses 16B-aligned split `Q6_0` weights (sharing the `Q6_0` LM head table for
+    token embeddings to save 133 MB), `half4` SIMD matvec (2× Apple Silicon FP16
+    ALU throughput), 1-simdgroup register LayerNorm (`D == 1280`), fused QKV +
+    KV-cache writes, 1-simdgroup causal self-attention for `n_kv <= 96`, shared-KV
+    multi-beam cross-attention (reading `kv_cross` once across all 5 beams),
+    single-command-buffer prompt evaluation, GPU-computed per-chunk SOT
+    `no_speech_prob` (`dec_nosp_prob`), and a single-pass split-V GPU fused
+    suppress + online logsumexp + exact timestamp rule + deterministic Top-K
+    kernel returning ~200 B/beam instead of copying 1 MB of logits/step. Also
+    precomputes `static_suppress_mask` / `nst_suppress_ids` once per
+    `whisper_context`.
+
+11. **Zero-duplicate-weight offload (`whisper_context::metal_full_offload`)**:
+    Immutable Metal 4 encoder weights and Metal decoder weights live on
+    `whisper_context` (per-state scratch and KV caches live on `whisper_state`).
+    When both engines are active (and DTW token timestamps are off), `whisper.cpp`
+    frees `ctx->model.buffers` right after packing and skips `ggml_backend_metal_init()`,
+    ggml KV caches (keeping CPU `kv_self.cells` metadata only), and all ggml
+    compute schedulers, cutting F16 warm worker footprint by ~460 MB (1,930 MB
+    → 1,470 MB) and avoiding duplicate model copies in RAM. Set `VOX_M4_DISABLE=1`
+    or `VOX_DEC_DISABLE=1` for fallback diagnostics.
