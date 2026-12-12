@@ -1,311 +1,699 @@
 ---
-import CommandMode from "../components/CommandMode.astro";
-import Faq from "../components/Faq.astro";
-import FeatureGrid from "../components/FeatureGrid.astro";
+/**
+ * Landing page, "Transcript": the page reads like the record of one
+ * dictation session. A timecode gutter runs down the left edge, every section
+ * starts at a timestamp, and the type is a book serif on paper, with the
+ * app's mono and orange kept for the machine parts (keys, labels, timecodes).
+ */
+import "@fontsource-variable/jetbrains-mono/wght.css";
+import "@fontsource-variable/newsreader/opsz.css";
+import "@fontsource-variable/newsreader/opsz-italic.css";
+import monoUrl from "@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2?url";
+import serifUrl from "@fontsource-variable/newsreader/files/newsreader-latin-opsz-normal.woff2?url";
+import appCommandPhone from "../assets/app-command-phone.webp";
+import appCommand from "../assets/app-command.webp";
+import appWindowPhone from "../assets/app-history-phone.webp";
+import appWindow from "../assets/app-history.webp";
+import { builds, githubHref } from "../data/builds";
 import { faqItems } from "../data/faq";
 import { defaultLang, getLocalizedPath, useTranslations } from "../i18n/utils";
-import BaseLayout from "../layouts/BaseLayout.astro";
+import LandingShell from "../layouts/LandingShell.astro";
 import { faqPageSchema, schemaGraph, softwareApplicationSchema } from "../seo";
 
 const lang = defaultLang;
 const t = useTranslations(lang);
 const title = t("meta.title");
 const description = t("meta.description");
-const schema = schemaGraph(softwareApplicationSchema(description), faqPageSchema(faqItems(t)));
+const faq = faqItems(t);
+const schema = schemaGraph(softwareApplicationSchema(description), faqPageSchema(faq));
 const downloadHref = getLocalizedPath("/download/", lang);
-const githubHref = "https://github.com/voxfusion/voxfusion";
+const files = builds(t);
+// The caret stays on the line of the title's last word.
+const titleWords = t("landing.title.b").split(" ");
+const titleTail = titleWords.pop();
+const titleHead = titleWords.join(" ");
+const fileHref = Object.fromEntries(files.map((b) => [b.id, b.href]));
+
+const steps = ([1, 2, 3] as const).map((n) => ({
+	n,
+	title: t(`landing.how.${n}.title`),
+	text: t(`landing.how.${n}.text`),
+}));
+const facts = (["languages", "uploads", "price", "engines"] as const).map((key) => ({
+	value: t(`landing.facts.${key}.value`),
+	label: t(`landing.facts.${key}.label`),
+	text: t(`landing.facts.${key}.text`),
+}));
+const commandPoints = (["cli", "isolated", "safePaste"] as const).map((key) => ({
+	label: t(`command.${key}.label`),
+	text: t(`command.${key}.text`),
+}));
+const demo = [
+	{ app: "Mail", text: "Hi Anna, the proposal looks great. Let’s review it Thursday." },
+	{ app: "Chat", text: "Sounds good, ship it." },
+	{ app: "Terminal", text: "Add retry logic to the upload handler and write a test." },
+	{ app: "Notes", text: "Remind me to renew the domain before the end of the month." },
+];
+// Bar heights for the waveform: fixed pseudo-random values, so the build is deterministic.
+const waveBars = Array.from({ length: 36 }, (_, i) => ({
+	i,
+	a: (0.25 + ((i * 7) % 10) * 0.07).toFixed(2),
+	b: (0.15 + ((i * 13) % 9) * 0.09).toFixed(2),
+}));
+const barStyle = (bar: (typeof waveBars)[number]) => `--i:${bar.i};--a:${bar.a};--b:${bar.b}`;
 ---
 
-<BaseLayout
+<LandingShell
 	title={title}
 	description={description}
 	lang={lang}
 	schema={schema}
-	showNavLinks
-	overlayNav
-	ctaHref={downloadHref}
-	ctaLabel={`${t("nav.download")} →`}
+	themeColor="#f3efe6"
+	colorScheme="light"
+	preloadFonts={[serifUrl, monoUrl]}
+	bodyClass="tx"
 >
-	<main id="main-content">
-		<header class="hero">
-			<canvas class="hero-bg" data-hero-bg aria-hidden="true"></canvas>
+	<a class="skip" href="#main-content">Skip to content</a>
 
-			<div class="hero-content">
-				<h1 class="hero-title">
-					<span class="title-main">{t("hero.title.line1")} {t("hero.title.line2")}</span>
-					<span class="title-accent">{t("hero.title.line3")}</span>
+	<header class="bar" data-bar>
+		<div class="bar-inner">
+			<a href="/" class="logo" aria-label="VoxFusion home">
+				<span class="logo-b">[</span>VOX<span class="logo-f">FUSION</span><span class="logo-b">]</span>
+			</a>
+			<nav class="bar-links" aria-label="Primary">
+				<a href="#how">{t("landing.how.tag")}</a>
+				<a href="#command">{t("landing.command.tag")}</a>
+				<a href="#faq">FAQ</a>
+				<a href={githubHref} target="_blank" rel="noopener noreferrer" data-umami-event="nav_github_click">GitHub</a>
+			</nav>
+			<a href={downloadHref} class="bar-cta" data-umami-event="nav_download_click">{t("landing.cta.download")}</a>
+		</div>
+	</header>
+
+	<main id="main-content">
+		<!-- 00:00 · Hero -->
+		<section class="row hero" aria-labelledby="hero-title">
+			<div class="gutter" aria-hidden="true">
+				<span class="rec"><span class="rec-dot"></span>REC</span>
+				<span class="tc">00:00.0</span>
+			</div>
+			<div class="col">
+				<p class="kicker">{t("landing.kicker")}</p>
+				<h1 id="hero-title" class="hero-title">
+					<span>{t("landing.title.a")}</span>
+					<em>{titleHead} <span class="nw">{titleTail}<span class="caret" aria-hidden="true"></span></span></em>
 				</h1>
-				<div class="hero-actions">
-					<a href={downloadHref} class="btn-primary" data-umami-event="hero_download_click">
-						<span class="btn-icon" aria-hidden="true">↓</span>
-						<span>{t("hero.cta.download")}</span>
+				<p class="lede">{t("landing.lede")}</p>
+
+				<div class="actions">
+					<a
+						href={downloadHref}
+						class="btn"
+						data-download-auto
+						data-href-mac={fileHref["macos-arm64"]}
+						data-href-mac-intel={fileHref["macos-x64"]}
+						data-href-windows={fileHref["windows-installer"]}
+						data-label-mac={t("landing.cta.mac")}
+						data-label-windows={t("landing.cta.windows")}
+						data-umami-event="hero_download_click"
+					>
+						<span class="btn-arrow" aria-hidden="true">↓</span>
+						<span data-download-label>{t("landing.cta.download")}</span>
 					</a>
-					<a href={githubHref} target="_blank" rel="noopener noreferrer" class="text-link" data-umami-event="hero_github_click">
-						{t("hero.cta.github")} <span aria-hidden="true">→</span>
-					</a>
+					<a href={downloadHref} class="link" data-umami-event="hero_all_downloads_click">{t("landing.cta.platforms")}</a>
+					<a href={githubHref} target="_blank" rel="noopener noreferrer" class="link" data-umami-event="hero_github_click">{t("landing.cta.source")}</a>
+				</div>
+				<p class="meta">{t("landing.meta")}</p>
+
+				<figure class="demo" aria-hidden="true" data-demo>
+					<div class="demo-head">
+						<span class="demo-app">
+							<span class="demo-dot"></span>
+							Dictating into <b data-demo-app>{demo[0].app}</b>
+						</span>
+						<span class="demo-status">{t("landing.demo.status")}</span>
+					</div>
+					<div class="demo-body">
+						<div class="wave" data-wave>
+							{waveBars.map((bar) => <i style={barStyle(bar)}></i>)}
+						</div>
+						<p class="demo-text"><span data-demo-text>{demo[0].text}</span><span class="demo-caret"></span></p>
+					</div>
+				</figure>
+			</div>
+		</section>
+
+		<!-- 00:07 · How it works -->
+		<section id="how" class="row" aria-labelledby="how-title">
+			<div class="gutter" aria-hidden="true"><span class="tc">00:07.4</span></div>
+			<div class="col">
+				<p class="tag">{t("landing.how.tag")}</p>
+				<h2 id="how-title" class="h2">{t("landing.how.title")}</h2>
+				<ol class="steps">
+					{steps.map((step) => (
+						<li class="step">
+							<span class="step-n" aria-hidden="true">0{step.n}</span>
+							<h3>{step.title}</h3>
+							<p>{step.text}</p>
+							{step.n === 1 && (
+								<span class="keys" aria-hidden="true">
+									<kbd class="key key-wide">right&nbsp;⌘</kbd>
+								</span>
+							)}
+							{step.n === 2 && (
+								<span class="keys" aria-hidden="true">
+									<span class="mini-wave">{waveBars.slice(0, 14).map((bar) => <i style={barStyle(bar)}></i>)}</span>
+								</span>
+							)}
+							{step.n === 3 && (
+								<span class="keys" aria-hidden="true">
+									<span class="cursor-line">ship it.<span class="demo-caret"></span></span>
+								</span>
+							)}
+						</li>
+					))}
+				</ol>
+			</div>
+		</section>
+
+		<!-- 00:15 · The app -->
+		<section class="row plate-row" aria-label={t("landing.fig.label")}>
+			<div class="gutter" aria-hidden="true"><span class="tc">00:15.9</span></div>
+			<div class="col">
+				<figure class="plate" data-umami-view="view_features">
+					<picture>
+						<source srcset={appWindowPhone.src} media="(max-width: 600px)" width={appWindowPhone.width / 3} height={appWindowPhone.height / 3} />
+						<img src={appWindow.src} width={appWindow.width / 3} height={appWindow.height / 3} alt={t("features.window.alt")} loading="lazy" decoding="async" />
+					</picture>
+					<figcaption><span class="fig">{t("landing.fig.label")}</span> {t("landing.fig.caption")}</figcaption>
+				</figure>
+			</div>
+		</section>
+
+		<!-- 00:21 · Numbers -->
+		<section class="row" aria-labelledby="facts-title">
+			<div class="gutter" aria-hidden="true"><span class="tc">00:21.2</span></div>
+			<div class="col">
+				<h2 id="facts-title" class="tag">{t("landing.facts.tag")}</h2>
+				<dl class="facts">
+					{facts.map((fact) => (
+						<div class="fact">
+							<dt><span class="fact-v">{fact.value}</span> <span class="fact-l">{fact.label}</span></dt>
+							<dd>{fact.text}</dd>
+						</div>
+					))}
+				</dl>
+			</div>
+		</section>
+
+		<!-- 00:28 · Dictionary -->
+		<section class="row" aria-labelledby="proof-title">
+			<div class="gutter" aria-hidden="true"><span class="tc">00:28.6</span></div>
+			<div class="col proof">
+				<div class="proof-copy">
+					<p class="tag">{t("landing.proof.tag")}</p>
+					<h2 id="proof-title" class="h2">{t("landing.proof.title")}</h2>
+					<p class="body">{t("landing.proof.text")}</p>
+					<p class="body body-2">{t("landing.proof.style")}</p>
+				</div>
+				<div class="proof-sheet" aria-hidden="true">
+					<p class="proof-line">
+						Send the deck to
+						<span class="fix"><del>Shivon</del><ins>Siobhan</ins></span>
+						and loop in the
+						<span class="fix"><del>cuber netties</del><ins>Kubernetes</ins></span>
+						team before
+						<span class="fix"><del>wed</del><ins>Wednesday</ins></span>.
+					</p>
+					<div class="proof-notes">
+						<span class="note-h">{t("landing.proof.note")}</span>
+						<span>Siobhan</span>
+						<span>Kubernetes</span>
+						<span class="note-dim">+ add a word</span>
+					</div>
 				</div>
 			</div>
-
-			<a href="#features" class="hero-scroll" aria-label="Scroll to features">
-				<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-					<polyline points="6 9 12 15 18 9"></polyline>
-				</svg>
-			</a>
-		</header>
-
-		<section id="features" class="section">
-			<FeatureGrid lang={lang} />
 		</section>
 
-		<section id="command" class="section">
-			<CommandMode lang={lang} />
+		<!-- 00:36 · Command Mode -->
+		<section id="command" class="ink" aria-labelledby="command-title" data-umami-view="view_command_mode">
+			<div class="row">
+				<div class="gutter" aria-hidden="true"><span class="tc">00:36.0</span></div>
+				<div class="col">
+					<div class="cmd-top">
+						<div>
+							<p class="tag">{t("landing.command.tag")} · <kbd class="key key-ink">⌃</kbd><kbd class="key key-ink">⇧</kbd><kbd class="key key-ink">Space</kbd></p>
+							<h2 id="command-title" class="h2">{t("landing.command.title")}</h2>
+							<p class="body">{t("command.lead")}</p>
+						</div>
+						<ol class="exchange" aria-label={t("landing.command.example")}>
+							<li>
+								<span class="ex-l">{t("landing.command.selected")}</span>
+								<span class="ex-t"><span class="ex-sel">{t("landing.command.selectedText")}</span></span>
+							</li>
+							<li>
+								<span class="ex-l">{t("landing.command.spoken")}</span>
+								<span class="ex-t ex-say">“{t("landing.command.spokenText")}”</span>
+							</li>
+							<li>
+								<span class="ex-l">{t("landing.command.result")}</span>
+								<span class="ex-t ex-out">{t("landing.command.resultText")}</span>
+							</li>
+							<li class="ex-note">{t("landing.command.example")}</li>
+						</ol>
+					</div>
+
+					<picture class="cmd-shot">
+						<source srcset={appCommandPhone.src} media="(max-width: 600px)" width={appCommandPhone.width / 3} height={appCommandPhone.height / 3} />
+						<img src={appCommand.src} width={appCommand.width / 3} height={appCommand.height / 3} alt={t("command.window.alt")} loading="lazy" decoding="async" />
+					</picture>
+
+					<ul class="cmd-points">
+						{commandPoints.map((p) => (
+							<li>
+								<h3>{p.label}</h3>
+								<p>{p.text}</p>
+							</li>
+						))}
+					</ul>
+				</div>
+			</div>
 		</section>
 
-		<section id="faq" class="section">
-			<Faq lang={lang} />
+		<!-- 00:44 · FAQ -->
+		<section id="faq" class="row" aria-labelledby="faq-title">
+			<div class="gutter" aria-hidden="true"><span class="tc">00:44.3</span></div>
+			<div class="col faq">
+				<div class="faq-head">
+					<p class="tag" data-umami-view="view_faq">FAQ</p>
+					<h2 id="faq-title" class="h2">{t("landing.faq.title")}</h2>
+					<a class="link" href="https://github.com/voxfusion/voxfusion/issues" target="_blank" rel="noopener noreferrer" data-umami-event="faq_github_click">{t("faq.contact.github")}</a>
+				</div>
+				<div class="faq-list">
+					{faq.map((item) => (
+						<details class="qa">
+							<summary data-umami-event="faq_toggle" data-umami-event-question={item.id}>
+								<span class="qa-n" aria-hidden="true">{item.id}</span>
+								<h3>{item.question}</h3>
+								<span class="qa-m" aria-hidden="true"></span>
+							</summary>
+							<p>{item.answer}</p>
+						</details>
+					))}
+				</div>
+			</div>
+		</section>
+
+		<!-- 00:52 · Download -->
+		<section id="download" class="row end" aria-labelledby="end-title">
+			<div class="gutter" aria-hidden="true">
+				<span class="tc">00:52.8</span>
+				<span class="rec rec-stop">■ END</span>
+			</div>
+			<div class="col">
+				<p class="tag">{t("landing.end.tag")}</p>
+				<h2 id="end-title" class="end-title">{t("landing.end.title")}</h2>
+				<ul class="files">
+					{files.map((build) => (
+						<li>
+							<a
+								href={build.href}
+								class="file"
+								data-os={build.os}
+								aria-label={build.ariaLabel}
+								data-umami-event={build.event}
+								data-umami-event-variant={build.variant}
+							>
+								<span class="file-t">{build.title}</span>
+								<span class="file-s">{build.spec}</span>
+								<span class="file-a" aria-hidden="true">↓</span>
+							</a>
+						</li>
+					))}
+				</ul>
+				<p class="req">{t("landing.end.requirements")}</p>
+			</div>
 		</section>
 	</main>
-</BaseLayout>
+
+	<footer class="foot">
+		<div class="foot-inner">
+			<span class="logo logo-sm"><span class="logo-b">[</span>VOX<span class="logo-f">FUSION</span><span class="logo-b">]</span></span>
+			<nav class="foot-links" aria-label="Footer">
+				<a href={downloadHref}>{t("nav.download")}</a>
+				<a href={githubHref} target="_blank" rel="noopener noreferrer">{t("nav.github")}</a>
+				<a href="/privacy/">{t("footer.privacy")}</a>
+				<a href="/terms/">{t("footer.terms")}</a>
+				<a href="/security/">{t("footer.security")}</a>
+			</nav>
+			<p class="foot-c">&copy; {new Date().getFullYear()} {t("footer.copyright")}</p>
+		</div>
+	</footer>
+
+	<script is:inline type="application/json" id="demo-lines" set:html={JSON.stringify(demo)} />
+</LandingShell>
 
 <script>
-	import "../scripts/hero-bg";
+	import { wireDownloadButtons } from "../scripts/platform";
+
+	wireDownloadButtons();
+
+	// The bar gains a rule and a solid paper background once the hero scrolls away.
+	const bar = document.querySelector<HTMLElement>("[data-bar]");
+	const onScroll = () => {
+		if (bar) bar.dataset.scrolled = window.scrollY > 24 ? "true" : "false";
+	};
+	onScroll();
+	window.addEventListener("scroll", onScroll, { passive: true });
+
+	// Hero demo: listen (the waveform moves), type the sentence, hold, next app.
+	const demo = document.querySelector<HTMLElement>("[data-demo]");
+	const textEl = document.querySelector<HTMLElement>("[data-demo-text]");
+	const appEl = document.querySelector<HTMLElement>("[data-demo-app]");
+	const linesEl = document.getElementById("demo-lines");
+	const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+	if (demo && textEl && appEl && linesEl && !reduce) {
+		const lines: { app: string; text: string }[] = JSON.parse(linesEl.textContent || "[]");
+		const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+		let visible = true;
+		new IntersectionObserver(([entry]) => {
+			visible = entry.isIntersecting;
+		}).observe(demo);
+
+		const run = async () => {
+			let i = 0;
+			for (;;) {
+				const line = lines[i % lines.length];
+				appEl.textContent = line.app;
+				textEl.textContent = "";
+				demo.dataset.state = "listening";
+				await wait(1700);
+				demo.dataset.state = "typing";
+				for (let c = 1; c <= line.text.length; c++) {
+					textEl.textContent = line.text.slice(0, c);
+					await wait(c < 3 ? 40 : 18);
+				}
+				demo.dataset.state = "done";
+				await wait(2600);
+				while (!visible || document.hidden) await wait(400);
+				i++;
+			}
+		};
+		run();
+	}
 </script>
 
-<style>
-	.hero {
-		position: relative;
-		isolation: isolate;
-		width: 100%;
-		height: 100vh;
-		height: 100dvh;
-		min-height: 540px;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		overflow: hidden;
-		padding: 96px 40px;
-		background: #0a0a0a;
-	}
+<style is:global>
+	.tx {
+		--paper: #f3efe6;
+		--paper-2: #ebe5d8;
+		--paper-3: #e2dbcc;
+		--ink: #171512;
+		--ink-2: #403b35;
+		--ink-3: #645d53;
+		--rule: #d6cdbc;
+		--rule-2: #c4b9a4;
+		--accent: #b93a15;
+		--accent-hi: #ff6a3d;
+		--mark: rgba(255, 106, 61, 0.22);
+		--serif: "Newsreader Variable", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+		--mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+		--ease: cubic-bezier(.2, .7, .2, 1);
+		--gutter: 128px;
+		--pad: 48px;
 
-	.hero-bg {
-		position: absolute;
-		inset: 0;
-		width: 100%;
-		height: 100%;
-		z-index: -1;
-		display: block;
-		pointer-events: none;
-		opacity: 0;
-		transition: opacity 0.65s var(--ease-out);
-	}
-
-	.hero-bg[data-ready="true"] {
-		opacity: 1;
-	}
-
-	.hero-content {
-		position: relative;
-		z-index: 1;
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		text-align: center;
-		max-width: 960px;
-		isolation: isolate;
-	}
-
-	.hero-content::before {
-		content: "";
-		position: absolute;
-		top: 50%;
-		left: 50%;
-		width: min(92vw, 760px);
-		height: clamp(240px, 38vh, 360px);
-		transform: translate(-50%, -50%);
-		background: radial-gradient(
-			ellipse at center,
-			rgba(10, 10, 10, 0.72) 0%,
-			rgba(10, 10, 10, 0.44) 42%,
-			rgba(10, 10, 10, 0.14) 70%,
-			transparent 100%
-		);
-		filter: blur(18px);
-		pointer-events: none;
-		z-index: -1;
-	}
-
-	.hero-title {
-		margin-bottom: 44px;
-		font-size: clamp(40px, 5.8vw, 78px);
-		font-weight: 600;
-		line-height: 1.06;
-		letter-spacing: -0.055em;
-		color: #f0f0f0;
-		text-shadow: 0 2px 24px rgba(0, 0, 0, 0.55);
-	}
-
-	.hero-title span {
-		display: block;
-	}
-
-	.title-accent {
-		color: #ff4d19;
-	}
-
-	.hero-actions {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: 28px;
-		flex-wrap: wrap;
-	}
-
-	/* Outlined at rest, filled on hover: one solid orange block above the fold reads as "dark page, neon button". */
-	.btn-primary {
-		display: inline-flex;
-		justify-content: center;
-		align-items: center;
-		gap: 12px;
-		padding: 17px 26px;
-		font-size: 13px;
-		font-weight: 600;
-		background: rgba(10, 10, 10, 0.76);
-		backdrop-filter: blur(10px);
-		-webkit-backdrop-filter: blur(10px);
-		border: 1px solid #ff4d19;
-		color: #ff4d19;
-		box-shadow: 4px 4px 0 #7a2409;
-		transition: background 0.2s, color 0.2s, transform 0.12s, box-shadow 0.12s;
-	}
-
-	.btn-primary:hover {
-		background: #ff4d19;
-		color: #090909;
-	}
-
-	.btn-primary:active {
-		transform: translate(3px, 3px);
-		box-shadow: 1px 1px 0 #7a2409;
-	}
-
-	.btn-icon {
+		margin: 0;
+		background: var(--paper);
+		color: var(--ink);
+		font-family: var(--serif);
 		font-size: 18px;
+		line-height: 1.55;
+		-webkit-font-smoothing: antialiased;
+		text-rendering: optimizeLegibility;
 	}
 
-	.text-link {
-		padding-bottom: 3px;
-		border-bottom: 1px solid rgba(255, 255, 255, 0.24);
-		color: #d8d8d8;
-		font-size: 13px;
-		transition: color 0.2s, border-color 0.2s;
+	.tx *, .tx *::before, .tx *::after { box-sizing: border-box; margin: 0; padding: 0; }
+	html:has(.tx) { scroll-behavior: smooth; scroll-padding-top: 72px; background: #f3efe6; }
+	.tx a { color: inherit; text-decoration: none; }
+	.tx h1, .tx h2, .tx h3 { text-wrap: balance; font-weight: 400; }
+	.tx p { text-wrap: pretty; }
+	.tx ::selection { background: #171512; color: #f3efe6; }
+	.tx a:focus-visible, .tx summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+	.tx img { display: block; max-width: 100%; height: auto; }
+
+	@media (max-width: 1100px) { .tx { --gutter: 96px; --pad: 32px; } }
+	@media (max-width: 600px) { .tx { --pad: 20px; font-size: 17px; } }
+	@media (prefers-reduced-motion: reduce) {
+		html:has(.tx) { scroll-behavior: auto; }
+	}
+</style>
+
+<style>
+	.skip { position: absolute; left: -9999px; top: 8px; z-index: 200; padding: 10px 14px; background: var(--ink); color: var(--paper); font: 13px var(--mono); }
+	.skip:focus { left: 8px; }
+
+	/* ---------- Top bar ---------- */
+	.bar { position: sticky; top: 0; z-index: 50; background: transparent; border-bottom: 1px solid transparent; transition: background .25s, border-color .25s; }
+	.bar[data-scrolled="true"] { background: rgba(243, 239, 230, .92); border-color: var(--rule); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+	.bar-inner { display: flex; align-items: center; gap: 32px; max-width: 1360px; margin: 0 auto; padding: 18px var(--pad); }
+	.logo { font: 700 14px/1 var(--mono); letter-spacing: .1em; color: var(--ink); white-space: nowrap; }
+	.logo-b { color: var(--accent); }
+	.logo-f { color: var(--ink-3); }
+	.logo-sm { font-size: 13px; }
+	.bar-links { display: flex; gap: 28px; margin-left: auto; font: 12px/1 var(--mono); letter-spacing: .04em; color: var(--ink-2); }
+	.bar-links a { padding-block: 6px; border-bottom: 1px solid transparent; transition: color .2s, border-color .2s; }
+	.bar-links a:hover { color: var(--ink); border-color: var(--ink); }
+	.bar-cta { padding: 10px 16px; border: 1px solid var(--ink); font: 600 12px/1 var(--mono); letter-spacing: .04em; transition: background .2s, color .2s; }
+	.bar-cta:hover { background: var(--ink); color: var(--paper); }
+
+	/* ---------- Transcript grid: timecode gutter + column ---------- */
+	.row { display: grid; grid-template-columns: var(--gutter) minmax(0, 1fr); max-width: 1360px; margin: 0 auto; padding-inline: var(--pad); }
+	.gutter { position: relative; display: flex; flex-direction: column; gap: 10px; padding-top: 128px; padding-right: 24px; border-right: 1px solid var(--rule); font: 11px/1 var(--mono); letter-spacing: .06em; color: var(--ink-3); }
+	.gutter .tc { position: sticky; top: 92px; }
+	.col { min-width: 0; padding: 128px 0 0 56px; }
+
+	.rec { display: inline-flex; align-items: center; gap: 7px; color: var(--accent); font-weight: 600; }
+	.rec-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: blink 1.4s steps(2, jump-none) infinite; }
+	.rec-stop { color: var(--ink-3); font-weight: 600; }
+	@keyframes blink { 50% { opacity: .15; } }
+
+	.tag, .kicker { font: 500 12px/1.4 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--accent); }
+	.h2 { margin-top: 18px; font-size: clamp(34px, 4.4vw, 60px); line-height: 1.04; letter-spacing: -.02em; }
+	.body { margin-top: 22px; max-width: 34em; font-size: 19px; color: var(--ink-2); }
+	.body-2 { margin-top: 14px; font-size: 17px; color: var(--ink-3); }
+
+	/* ---------- Hero ---------- */
+	.hero .gutter, .hero .col { padding-top: 72px; }
+	.hero-title { margin-top: 26px; font-size: clamp(64px, 11.2vw, 170px); line-height: .9; letter-spacing: -.035em; font-weight: 380; }
+	.hero-title > span { display: block; }
+	.nw { white-space: nowrap; }
+	.hero-title em { display: block; font-style: italic; font-weight: 340; letter-spacing: -.04em; }
+	.caret { display: inline-block; width: .08em; height: .78em; margin-left: .06em; vertical-align: -.04em; background: var(--accent); animation: blink 1.1s steps(2, jump-none) infinite; }
+	.lede { max-width: 30em; margin-top: 40px; font-size: clamp(19px, 1.6vw, 23px); line-height: 1.5; color: var(--ink-2); }
+
+	.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 28px; margin-top: 40px; }
+	.btn { display: inline-flex; align-items: center; gap: 12px; padding: 17px 26px; background: var(--ink); color: var(--paper); font: 600 14px/1 var(--mono); letter-spacing: .02em; transition: transform .15s var(--ease), box-shadow .15s var(--ease), background .2s; box-shadow: 0 0 0 0 var(--accent); }
+	.btn:hover { transform: translate(-3px, -3px); box-shadow: 3px 3px 0 0 var(--accent); }
+	.btn:active { transform: none; box-shadow: none; }
+	.btn-arrow { font-size: 17px; }
+	.link { padding-bottom: 3px; border-bottom: 1px solid var(--rule-2); font: 13px/1.2 var(--mono); color: var(--ink-2); transition: color .2s, border-color .2s; }
+	.link:hover { color: var(--ink); border-color: var(--accent); }
+	.meta { margin-top: 22px; font: 12px/1.5 var(--mono); letter-spacing: .02em; color: var(--ink-3); }
+
+	/* The dictation demo: a strip like a line of the transcript being written. */
+	.demo { margin-top: 72px; border-top: 1px solid var(--ink); border-bottom: 1px solid var(--rule); }
+	.demo-head { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0; font: 11px/1.3 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); }
+	.demo-head b { color: var(--ink); font-weight: 600; }
+	.demo-app { display: inline-flex; align-items: center; gap: 8px; }
+	.demo-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+	.demo-status::before { content: "● "; color: #3f7a4f; }
+	.demo-body { display: grid; grid-template-columns: 172px minmax(0, 1fr); align-items: center; gap: 32px; padding: 22px 0 28px; }
+	.demo-text { min-height: 1.4em; font-size: clamp(22px, 2.4vw, 34px); line-height: 1.3; font-style: italic; letter-spacing: -.01em; }
+	.demo-caret { display: inline-block; width: 2px; height: 1em; margin-left: 3px; vertical-align: -.15em; background: var(--accent); animation: blink 1s steps(2, jump-none) infinite; }
+
+	.wave { display: flex; align-items: center; gap: 3px; height: 48px; }
+	.wave i, .mini-wave i { display: block; flex: 1; height: 100%; background: var(--ink); border-radius: 1px; transform: scaleY(.14); transform-origin: center; }
+	.demo[data-state="listening"] .wave i { animation: talk .9s var(--ease) infinite alternate; animation-delay: calc(var(--i) * -97ms); }
+	.demo[data-state="typing"] .wave i { animation: talk .9s var(--ease) infinite alternate; animation-delay: calc(var(--i) * -97ms); opacity: .35; }
+	.demo[data-state="listening"] .demo-dot { animation: blink 1s steps(2, jump-none) infinite; }
+	@keyframes talk {
+		0% { transform: scaleY(.1); }
+		35% { transform: scaleY(var(--a)); }
+		100% { transform: scaleY(var(--b)); }
 	}
 
-	.text-link:hover {
-		color: #fff;
-		border-color: #ff6b3d;
+	/* ---------- How it works ---------- */
+	.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 56px; list-style: none; border-top: 1px solid var(--ink); }
+	.step { position: relative; display: flex; flex-direction: column; padding: 26px 32px 0 0; }
+	.step + .step { padding-left: 32px; border-left: 1px solid var(--rule); }
+	.step-n { font: 500 12px/1 var(--mono); color: var(--accent); letter-spacing: .1em; }
+	.step h3 { margin-top: 18px; font-size: clamp(30px, 3vw, 42px); line-height: 1.05; font-style: italic; letter-spacing: -.02em; }
+	.step p { margin-top: 14px; font-size: 17px; color: var(--ink-2); }
+	.keys { display: flex; align-items: center; height: 64px; margin-top: auto; padding-top: 28px; }
+	.key { display: inline-flex; align-items: center; justify-content: center; min-width: 40px; height: 40px; padding: 0 12px; border: 1px solid var(--ink); border-bottom-width: 4px; border-radius: 6px; background: var(--paper); font: 500 13px/1 var(--mono); color: var(--ink); }
+	.key-wide { min-width: 120px; justify-content: flex-end; animation: press 3.2s var(--ease) infinite; }
+	@keyframes press { 0%, 12%, 70%, 100% { transform: none; border-bottom-width: 4px; } 18%, 64% { transform: translateY(3px); border-bottom-width: 1px; background: var(--paper-3); } }
+	.mini-wave { display: flex; align-items: center; gap: 3px; width: 120px; height: 36px; }
+	.mini-wave i { animation: talk .9s var(--ease) infinite alternate; animation-delay: calc(var(--i) * -97ms); }
+	.cursor-line { font: italic 22px/1 var(--serif); padding: 8px 12px; background: var(--mark); }
+
+	/* ---------- Plate ---------- */
+	.plate { padding: 28px; background: var(--paper-2); border: 1px solid var(--rule); }
+	.plate picture { display: block; box-shadow: 0 1px 0 rgba(0,0,0,.04), 0 24px 60px -24px rgba(40, 28, 16, .45); }
+	.plate img { width: 100%; aspect-ratio: 1024 / 650; object-fit: cover; object-position: top; }
+	.plate figcaption { max-width: 60em; margin-top: 20px; font-size: 16px; font-style: italic; color: var(--ink-2); }
+	.fig { margin-right: 8px; font: normal 500 11px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--accent); }
+	.plate-row .col { padding-top: 88px; }
+
+	/* ---------- Facts ---------- */
+	.facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 32px; border-top: 1px solid var(--ink); }
+	.fact { padding: 28px 28px 0 0; }
+	.fact + .fact { padding-left: 28px; border-left: 1px solid var(--rule); }
+	.fact dt { display: flex; flex-direction: column; gap: 10px; }
+	.fact-v { font-size: clamp(64px, 7vw, 112px); line-height: .85; letter-spacing: -.04em; font-weight: 340; font-variant-numeric: lining-nums; }
+	.fact-l { font: 500 11px/1.3 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--accent); }
+	.fact dd { margin-top: 14px; font-size: 16px; color: var(--ink-2); }
+
+	/* ---------- Proof sheet (dictionary) ---------- */
+	.proof { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 56px; align-items: end; }
+	.proof-sheet { position: relative; padding: 44px 40px 32px; background: #fbf9f4; border: 1px solid var(--rule); box-shadow: 0 30px 60px -40px rgba(40, 28, 16, .5); transform: rotate(-.6deg); }
+	.proof-line { font-size: clamp(24px, 2.5vw, 34px); line-height: 2.05; letter-spacing: -.01em; }
+	.fix { position: relative; white-space: nowrap; }
+	.fix del { text-decoration: line-through; text-decoration-color: var(--accent); text-decoration-thickness: 2px; color: var(--ink-3); }
+	.fix ins { position: absolute; left: 0; bottom: 1.15em; font-style: italic; text-decoration: none; color: var(--accent); font-size: .78em; line-height: 1; white-space: nowrap; }
+	.fix ins::before { content: "‸"; position: absolute; left: -.55em; bottom: -.95em; font-style: normal; }
+	.proof-notes { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 24px; padding-top: 18px; border-top: 1px dashed var(--rule-2); font: 12px/1 var(--mono); }
+	.proof-notes span { padding: 7px 10px; border: 1px solid var(--rule-2); color: var(--ink-2); }
+	.proof-notes .note-h { border-color: transparent; padding-left: 0; color: var(--accent); letter-spacing: .1em; text-transform: uppercase; font-size: 11px; }
+	.proof-notes .note-dim { color: var(--ink-3); border-style: dashed; }
+
+	/* ---------- Command Mode (the one dark spread) ---------- */
+	.ink { margin-top: 144px; background: var(--ink); color: #efe9dd; }
+	.ink .gutter { border-color: #3a352e; color: #a39b8d; }
+	.ink .col { padding-bottom: 120px; }
+	.ink .tag { color: var(--accent-hi); }
+	.ink .body { color: #cfc7b8; }
+	.key-ink { min-width: 30px; height: 28px; margin-left: 4px; padding: 0 8px; background: transparent; border-color: #8b8272; color: #efe9dd; font-size: 12px; text-transform: none; letter-spacing: 0; vertical-align: middle; }
+	.cmd-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 64px; align-items: end; }
+	.exchange { list-style: none; border-top: 1px solid #efe9dd; }
+	.exchange li { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 20px; padding: 18px 0; border-bottom: 1px solid #3a352e; }
+	.ex-l { padding-top: 6px; font: 500 11px/1.3 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: #a39b8d; }
+	.ex-t { font-size: 22px; line-height: 1.35; }
+	.ex-sel { padding: 2px 4px; -webkit-box-decoration-break: clone; box-decoration-break: clone; background: rgba(120, 160, 255, .22); font-family: var(--mono); font-size: 15px; line-height: 1.9; color: #e8e2d6; }
+	.ex-say { font-style: italic; color: var(--accent-hi); }
+	.ex-out { color: #fff; }
+	.exchange .ex-note { display: block; padding: 12px 0 0; border: 0; font: italic 14px/1.4 var(--serif); color: #a39b8d; }
+	.cmd-shot { display: block; margin-top: 72px; }
+	.cmd-shot img { width: 100%; aspect-ratio: 1024 / 520; object-fit: cover; object-position: top; border: 1px solid #3a352e; }
+	.cmd-points { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px; margin-top: 48px; list-style: none; }
+	.cmd-points h3 { font: 500 11px/1.3 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--accent-hi); }
+	.cmd-points p { margin-top: 12px; font-size: 16px; color: #cfc7b8; }
+
+	/* ---------- FAQ ---------- */
+	.faq { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 56px; }
+	.faq-head { align-self: start; position: sticky; top: 112px; }
+	.faq-head .link { display: inline-block; margin-top: 28px; }
+	.faq-list { border-top: 1px solid var(--ink); }
+	.qa { border-bottom: 1px solid var(--rule); interpolate-size: allow-keywords; }
+	.qa summary { display: grid; grid-template-columns: 40px minmax(0, 1fr) 24px; align-items: baseline; gap: 12px; padding: 22px 0; cursor: pointer; list-style: none; }
+	.qa summary::-webkit-details-marker { display: none; }
+	.qa-n { font: 11px/1 var(--mono); color: var(--ink-3); }
+	.qa h3 { font-size: 22px; line-height: 1.3; letter-spacing: -.01em; transition: color .2s; }
+	.qa summary:hover h3, .qa[open] h3 { color: var(--accent); }
+	.qa-m { justify-self: end; font: 18px/1 var(--mono); color: var(--ink-3); }
+	.qa-m::before { content: "+"; }
+	.qa[open] .qa-m::before { content: "−"; }
+	.qa p { max-width: 38em; padding: 0 0 26px 52px; font-size: 17px; color: var(--ink-2); }
+	.qa::details-content { block-size: 0; overflow: clip; transition: block-size .3s var(--ease), content-visibility .3s allow-discrete; }
+	.qa[open]::details-content { block-size: auto; }
+
+	/* ---------- Download ---------- */
+	.end .col { padding-bottom: 128px; }
+	.end-title { margin-top: 18px; font-size: clamp(52px, 8vw, 128px); line-height: .92; letter-spacing: -.035em; font-style: italic; font-weight: 340; }
+	.files { margin-top: 48px; list-style: none; border-top: 1px solid var(--ink); }
+	.file { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 40px; align-items: baseline; gap: 20px; padding: 22px 0; border-bottom: 1px solid var(--rule); transition: background .2s, padding .2s var(--ease); }
+	.file-t { font-size: clamp(22px, 2.2vw, 30px); letter-spacing: -.01em; }
+	.file-s { font: 13px/1.4 var(--mono); color: var(--ink-3); }
+	.file-a { justify-self: end; font: 20px/1 var(--mono); color: var(--accent); transition: transform .2s var(--ease); }
+	.file:hover { padding-inline: 16px; background: var(--paper-2); }
+	.file:hover .file-a { transform: translateY(3px); }
+	.req { max-width: 46em; margin-top: 24px; font-size: 15px; font-style: italic; color: var(--ink-3); }
+
+	/* ---------- Footer ---------- */
+	.foot { border-top: 1px solid var(--ink); }
+	.foot-inner { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 40px; max-width: 1360px; margin: 0 auto; padding: 32px var(--pad) 40px; }
+	.foot-links { display: flex; flex-wrap: wrap; gap: 10px 24px; font: 12px/1.4 var(--mono); color: var(--ink-2); }
+	.foot-links a:hover { color: var(--accent); }
+	.foot-c { margin-left: auto; font: 11px/1.4 var(--mono); color: var(--ink-3); }
+
+	/* ---------- Responsive ---------- */
+	@media (max-width: 1100px) {
+		.col { padding-left: 40px; }
+		.facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+		.fact:nth-child(3) { padding-left: 0; border-left: 0; }
+		.fact:nth-child(n + 3) { margin-top: 40px; }
+		.proof { grid-template-columns: 1fr; gap: 48px; }
+		.cmd-top { grid-template-columns: 1fr; gap: 48px; }
+		.faq { grid-template-columns: 1fr; gap: 32px; }
+		.faq-head { position: static; }
 	}
 
-	.hero-scroll {
-		position: absolute;
-		bottom: 22px;
-		left: 50%;
-		transform: translateX(-50%);
-		z-index: 1;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 36px;
-		height: 36px;
-		color: rgba(230, 230, 230, 0.42);
-		transition: color 0.2s;
+	@media (max-width: 860px) {
+		.bar-links { display: none; }
+		.bar-cta { margin-left: auto; }
+		.steps { grid-template-columns: 1fr; }
+		.step, .step + .step { padding: 28px 0; border-left: 0; }
+		.step + .step { border-top: 1px solid var(--rule); }
+		.keys { margin-top: 0; padding-top: 16px; height: auto; }
+		.cmd-points { grid-template-columns: 1fr; gap: 28px; }
+		.file { grid-template-columns: minmax(0, 1fr) 32px; gap: 6px 16px; }
+		.file-s { grid-row: 2; }
+		.file-a { grid-row: 1 / span 2; align-self: center; }
+		.foot-c { margin-left: 0; width: 100%; }
 	}
 
-	.hero-scroll:hover {
-		color: rgba(255, 255, 255, 0.85);
-	}
-
-	.hero-scroll svg {
-		animation: heroScrollDrift 2.2s ease-in-out infinite;
-	}
-
-	@keyframes heroScrollDrift {
-		0%, 100% {
-			transform: translateY(0);
-			opacity: 0.7;
-		}
-		50% {
-			transform: translateY(5px);
-			opacity: 1;
-		}
-	}
-
-	.section {
-		max-width: 1280px;
-		margin: 0 auto;
-		padding-inline: 40px;
-		padding-top: 96px;
-	}
-
-	#command {
-		padding-top: 136px;
-	}
-
-	#faq {
-		padding-top: 144px;
-		padding-bottom: 168px;
-	}
-
-	@media (max-width: 1050px) {
-		.hero, .section {
-			padding-inline: 28px;
-		}
-	}
-
-	@media (max-width: 800px) {
-		.section {
-			padding-top: 72px;
-		}
-		#command {
-			padding-top: 96px;
-		}
-		#faq {
-			padding-top: 104px;
-			padding-bottom: 104px;
-		}
-	}
-
-	@media (max-width: 540px) {
-		.hero, .section {
-			padding-inline: 20px;
-		}
-		.hero {
-			padding-block: 84px;
-		}
-		.hero-title {
-			margin-bottom: 32px;
-			font-size: clamp(34px, 10.5vw, 48px);
-		}
-		.hero-actions {
-			gap: 20px;
-		}
-		.section {
-			padding-top: 64px;
-		}
-		#command {
-			padding-top: 84px;
-		}
-		#faq {
-			padding-top: 88px;
-			padding-bottom: 88px;
-		}
+	/* Phones: the gutter folds into a timecode above each section. */
+	@media (max-width: 600px) {
+		.bar-inner { padding-block: 14px; }
+		.row { grid-template-columns: 1fr; }
+		.gutter { flex-direction: row; align-items: center; gap: 14px; padding: 72px 0 14px; border-right: 0; border-bottom: 1px solid var(--rule); }
+		.gutter .tc { position: static; }
+		.col { padding: 28px 0 0; }
+		.hero .gutter { padding-top: 24px; }
+		.hero .col { padding-top: 24px; }
+		.hero-title { margin-top: 20px; font-size: clamp(54px, 17vw, 84px); }
+		.lede { margin-top: 28px; }
+		.actions { margin-top: 32px; }
+		.btn { width: 100%; justify-content: center; }
+		.demo { margin-top: 48px; }
+		.demo-body { grid-template-columns: 1fr; gap: 16px; }
+		.wave { height: 36px; }
+		.plate-row .col { padding-top: 28px; }
+		.plate { padding: 12px; margin-inline: -8px; }
+		.plate img { aspect-ratio: auto; }
+		.facts { grid-template-columns: 1fr; }
+		.fact, .fact + .fact { padding: 24px 0 0; border-left: 0; margin-top: 0; }
+		.fact + .fact { margin-top: 24px; border-top: 1px solid var(--rule); }
+		.proof-sheet { padding: 36px 18px 22px; transform: none; }
+		.proof-line { font-size: 22px; line-height: 2.2; }
+		.ink { margin-top: 96px; }
+		.ink .col { padding-bottom: 80px; }
+		.ink .gutter { border-color: #3a352e; }
+		.exchange li { grid-template-columns: 1fr; gap: 6px; }
+		.ex-l { padding-top: 0; }
+		.cmd-shot { margin-top: 48px; }
+		.cmd-shot img { aspect-ratio: auto; }
+		.qa summary { grid-template-columns: 28px minmax(0, 1fr) 20px; }
+		.qa h3 { font-size: 19px; }
+		.qa p { padding-left: 40px; font-size: 16px; }
+		.end .col { padding-bottom: 88px; }
+		.end-title { font-size: clamp(46px, 14vw, 64px); }
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.hero-bg, .btn-primary, .text-link, .hero-scroll {
-			transition: none;
-		}
-		.hero-scroll svg {
-			animation: none;
-		}
+		.rec-dot, .caret, .demo-caret, .key-wide, .mini-wave i, .wave i { animation: none !important; }
+		.wave i, .mini-wave i { transform: scaleY(var(--a)); }
+		.bar, .btn, .file, .file-a, .qa::details-content { transition: none; }
 	}
 </style>
