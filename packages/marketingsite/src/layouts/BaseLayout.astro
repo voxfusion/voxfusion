@@ -9,9 +9,9 @@
  *   - ctaHref + ctaLabel render the text link on the right.
  *   - <slot name="nav-extra" /> renders inside <nav> after .nav-inner
  *     (used by the download page's mobile menu).
- *   - showFooter=false lets a page render its own footer (404).
+ *   - The navigation slot and showFooter=false let landing pages supply their own chrome.
  *
- * The font is self-hosted: the site makes no third-party font requests.
+ * Fonts are self-hosted.
  */
 import "@fontsource-variable/jetbrains-mono/wght.css";
 import fontUrl from "@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2?url";
@@ -31,7 +31,7 @@ interface Props {
 	ctaLabel?: string;
 	bodyClass?: string;
 	showFooter?: boolean;
-	overlayNav?: boolean;
+	themeColor?: string;
 }
 
 const {
@@ -45,7 +45,7 @@ const {
 	ctaLabel,
 	bodyClass,
 	showFooter = true,
-	overlayNav = false,
+	themeColor = "#0a0a0a",
 } = Astro.props;
 const t = useTranslations(lang);
 const home = getLocalizedPath("/", lang);
@@ -57,44 +57,35 @@ const home = getLocalizedPath("/", lang);
 	<meta charset="UTF-8" />
 	<Seo title={title} description={description} lang={lang} noindex={noindex} schema={schema} />
 	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-	<meta name="theme-color" content="#0a0a0a" />
+	<meta name="theme-color" content={themeColor} />
 	<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-	<link rel="preload" href={fontUrl} as="font" type="font/woff2" crossorigin />
+	<slot name="font-preload">
+		<link rel="preload" href={fontUrl} as="font" type="font/woff2" crossorigin />
+	</slot>
 	<meta name="mailru-domain" content="a5ieqZ6Dkv267Psx" />
 	<title>{title}</title>
 </head>
 <body class={bodyClass}>
 
-	<nav class:list={["nav", { "nav-overlay": overlayNav }]} data-nav>
-		<div class="nav-inner">
-			<a href={home} class="logo">
-				<span class="logo-bracket">[</span>VOX<span class="logo-accent">FUSION</span><span class="logo-bracket">]</span>
-			</a>
-			{showNavLinks && (
-				<a href="https://github.com/voxfusion/voxfusion" target="_blank" rel="noopener noreferrer" class="nav-link">{t("nav.github")}</a>
-			)}
-			{ctaHref && ctaLabel && <a href={ctaHref} class="nav-link nav-cta">{ctaLabel}</a>}
-		</div>
-		<slot name="nav-extra" />
-	</nav>
+	<slot name="navigation">
+		<nav class="nav">
+			<div class="nav-inner">
+				<a href={home} class="logo">
+					<span class="logo-bracket">[</span>VOX<span class="logo-accent">FUSION</span><span class="logo-bracket">]</span>
+				</a>
+				{showNavLinks && (
+					<a href="https://github.com/voxfusion/voxfusion" target="_blank" rel="noopener noreferrer" class="nav-link">{t("nav.github")}</a>
+				)}
+				{ctaHref && ctaLabel && <a href={ctaHref} class="nav-link nav-cta">{ctaLabel}</a>}
+			</div>
+			<slot name="nav-extra" />
+		</nav>
+	</slot>
 
 	<slot />
 
 	{showFooter && <Footer lang={lang} />}
 	<Umami />
-	{overlayNav && (
-		<script is:inline>
-			(() => {
-				const nav = document.querySelector("[data-nav]");
-				if (!nav) return;
-				const update = () => {
-					nav.dataset.scrolled = window.scrollY > 120 ? "true" : "false";
-				};
-				update();
-				window.addEventListener("scroll", update, { passive: true });
-			})();
-		</script>
-	)}
 </body>
 </html>
 
@@ -163,19 +154,6 @@ const home = getLocalizedPath("/", lang);
 		backdrop-filter: blur(16px);
 		-webkit-backdrop-filter: blur(16px);
 		transition: opacity 0.28s var(--ease-out), transform 0.28s var(--ease-out);
-	}
-
-	.nav-overlay {
-		opacity: 0;
-		transform: translateY(-100%);
-		pointer-events: none;
-	}
-
-	.nav-overlay[data-scrolled="true"],
-	.nav-overlay:focus-within {
-		opacity: 1;
-		transform: translateY(0);
-		pointer-events: auto;
 	}
 
 	.nav-inner {
