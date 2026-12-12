@@ -87,7 +87,6 @@ impl HomePage {
             cx.subscribe_in(&events::hub(cx), window, |this, _, event, window, cx| {
                 match event {
                     AppEvent::TranscriptionCreated => {
-                        analytics::capture(cx, "transcription_created", &[]);
                         this.start_fetch(None, cx);
                     }
                     AppEvent::TranscriptionsCleared => {

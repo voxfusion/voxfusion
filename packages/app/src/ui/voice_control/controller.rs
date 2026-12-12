@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::analytics;
 use crate::backend::{self, AppEvent, TargetIdentity};
 use crate::events;
 use crate::settings::SettingsStore;
@@ -184,6 +185,9 @@ pub struct VoiceController {
     /// running recording started. Once turned off, stays false until the next
     /// recording starts.
     recording_save_history: bool,
+    /// Keep the recording's original context if onboarding ends while
+    /// transcribing or before a retry.
+    recording_is_practice: bool,
     /// Per-transcription opt-in locks for in-flight transcriptions. Turning
     /// history off locks and clears every live flag so opt-out cannot overlap
     /// with the final storage commit, and even a brief opt-out discards it.
@@ -257,6 +261,7 @@ impl VoiceController {
             pending_domain: None,
             pending_screen_context: None,
             recording_save_history: true,
+            recording_is_practice: false,
             active_transcriptions: Vec::new(),
             lifecycle: Arc::new(Mutex::new(())),
             media_lock: Arc::new(Mutex::new(())),
@@ -680,6 +685,7 @@ impl VoiceController {
             phase: StartPhase::OpeningMic,
         });
         self.recording_save_history = SettingsStore::get(cx).save_transcription_history;
+        self.recording_is_practice = self.learning_active || !self.onboarding_complete;
         self.clear_error_state(cx);
         self.cancel_pending_media_quiet();
         // Register Escape right away so it can cancel even a pending start
@@ -1045,6 +1051,7 @@ impl VoiceController {
         };
 
         let is_command = mode == RecordingMode::Command;
+        let is_practice = self.recording_is_practice;
         let stopped_at = Instant::now();
         log::info!(target: "voice", "stop_recording_started mode={}", mode.name());
         self.cancel_pending_media_quiet();
@@ -1168,6 +1175,7 @@ impl VoiceController {
                         target,
                         target_identity,
                         is_command,
+                        is_practice,
                         generation,
                         command_cancel.clone(),
                         is_command.then_some(command_cancel_rx),
@@ -1595,6 +1603,7 @@ impl VoiceController {
         mut target: Target,
         mut target_identity: TargetIdentity,
         is_command: bool,
+        is_practice: bool,
         generation: u64,
         command_cancel: Arc<AtomicBool>,
         command_cancel_rx: Option<async_channel::Receiver<()>>,
@@ -1759,6 +1768,7 @@ impl VoiceController {
                         target,
                         target_identity,
                         is_command,
+                        is_practice,
                         selected_text,
                         screen_context: retry_screen_context,
                         retention,
@@ -1899,6 +1909,7 @@ impl VoiceController {
                             target,
                             target_identity,
                             is_command,
+                            is_practice,
                             selected_text,
                             screen_context: retry_context_enabled.then_some(screen_context).flatten(),
                             retention,
@@ -1928,7 +1939,7 @@ impl VoiceController {
         let character_count = result.text.encode_utf16().count();
         let insert_started = Instant::now();
 
-        let (insert_ms, post_speech_ms) = if is_command {
+        let (insert_ms, post_speech_ms, inserted) = if is_command {
             if Self::command_cancelled(this, cx, is_command, generation)
                 || command_cancel.load(Ordering::Acquire)
             {
@@ -1949,6 +1960,7 @@ impl VoiceController {
                 })
             });
             let paste_result = pasted.await;
+            let inserted = matches!(paste_result, Ok(backend::CommandPasteOutcome::Pasted));
             let insert_ms = insert_started.elapsed().as_millis() as u64;
             let post_speech_ms = stopped_at.elapsed().as_millis() as u64;
             match paste_result {
@@ -2034,7 +2046,7 @@ impl VoiceController {
                     .await?;
                 }
             }
-            (insert_ms, post_speech_ms)
+            (insert_ms, post_speech_ms, inserted)
         } else {
             let typed = cx.update(|cx| {
                 let text = result.text.clone();
@@ -2042,6 +2054,7 @@ impl VoiceController {
             });
 
             let typed_result = typed.await;
+            let inserted = typed_result.is_ok();
             let insert_ms = insert_started.elapsed().as_millis() as u64;
             let post_speech_ms = stopped_at.elapsed().as_millis() as u64;
 
@@ -2071,7 +2084,7 @@ impl VoiceController {
                         .await?;
                 }
             }
-            (insert_ms, post_speech_ms)
+            (insert_ms, post_speech_ms, inserted)
         };
 
         if Self::command_cancelled(this, cx, is_command, generation)
@@ -2082,6 +2095,23 @@ impl VoiceController {
             }
             return Ok(());
         }
+
+        // One outcome per nonempty result, even with history disabled or no
+        // main window. The delayed UI notification below only refreshes views.
+        let mode = if is_practice {
+            "practice"
+        } else if is_command {
+            "command"
+        } else {
+            "dictation"
+        };
+        cx.update(|cx| {
+            analytics::capture(
+                cx,
+                "transcription_created",
+                &[("mode", mode.into()), ("inserted", inserted.into())],
+            );
+        });
 
         let save_history = retention.allowed()
             && cx.update(|cx| SettingsStore::get(cx).save_transcription_history);
@@ -2231,6 +2261,7 @@ impl VoiceController {
                 retry.target,
                 retry.target_identity,
                 retry.is_command,
+                retry.is_practice,
                 generation,
                 command_cancel,
                 retry_is_command.then_some(command_cancel_rx),

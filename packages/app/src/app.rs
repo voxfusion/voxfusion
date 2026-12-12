@@ -69,7 +69,11 @@ pub fn run() {
         platform::activation::become_menu_bar_app();
         init_interface(cx);
         events::init(sender.clone(), receiver, cx);
-        SettingsStore::init(Some(paths::settings_file()), None, cx);
+        // SettingsStore writes defaults on first run. Check before that write
+        // so upgrades and resumed onboarding never count as new installations.
+        let settings_file = paths::settings_file();
+        let first_launch = matches!(settings_file.try_exists(), Ok(false));
+        SettingsStore::init(Some(settings_file), None, cx);
 
         let backend = match NativeBackend::new(sender.clone()) {
             Ok(backend) => backend,
@@ -83,7 +87,7 @@ pub fn run() {
         backend::sync_cleanup_enabled(cx, SettingsStore::get(cx).text_cleanup_enabled);
 
         analytics::init(cx);
-        analytics::capture(cx, "app_opened", &[]);
+        analytics::capture(cx, "app_opened", &[("first_launch", first_launch.into())]);
 
         ui::voice_control::init(cx);
         log::info!(target: "runtime", "voice_control_created");
