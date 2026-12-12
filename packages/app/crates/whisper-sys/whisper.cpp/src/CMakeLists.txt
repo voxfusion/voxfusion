@@ -185,12 +185,30 @@ endif()
 
 # whisper
 
+if (APPLE AND GGML_METAL)
+    set(WHISPER_METAL4_SOURCES
+        metal4/whisper-metal4.h
+        metal4/whisper-metal4.mm
+        metal4/whisper-metal-dec.h
+        metal4/whisper-metal-dec.mm)
+    set_source_files_properties(
+        metal4/whisper-metal4.mm
+        metal4/whisper-metal-dec.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+else()
+    set(WHISPER_METAL4_SOURCES
+        metal4/whisper-metal4.h
+        metal4/whisper-metal-dec.h
+        metal4/whisper-metal4-stub.cpp)
+endif()
+
 add_library(whisper
             ../include/whisper.h
             whisper-arch.h
             whisper.cpp
             aneforge/whisper-aneforge.h
             aneforge/whisper-aneforge.cpp
+            ${WHISPER_METAL4_SOURCES}
             )
 
 add_library(parakeet

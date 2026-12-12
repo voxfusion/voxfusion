@@ -12,6 +12,8 @@
 #endif
 
 #include "aneforge/whisper-aneforge.h"
+#include "metal4/whisper-metal4.h"
+#include "metal4/whisper-metal-dec.h"
 
 #ifdef WHISPER_USE_OPENVINO
 #include "openvino/whisper-openvino-encoder.h"
@@ -23,6 +25,7 @@
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#include <malloc/malloc.h>
 #endif
 
 #include <atomic>
@@ -802,6 +805,9 @@ struct whisper_decoder {
     // work container used to avoid memory allocations
     std::vector<whisper_pair<double, whisper_vocab::id>> logits_id;
 
+    bool has_gpu_topk = false;
+    std::vector<whisper_token_data> gpu_topk;
+
     mutable std::mt19937 rng; // used for sampling at t > 0.0
 };
 
@@ -886,6 +892,10 @@ struct whisper_state {
 #endif
 
     whisper_aneforge_context * ctx_aneforge = nullptr;
+    whisper_metal4_context * ctx_metal4 = nullptr;
+    whisper_metal_dec_context * ctx_metal_dec = nullptr;
+    std::vector<int32_t>  dec_cell_pos;
+    std::vector<uint32_t> dec_cell_mask;
 
 #ifdef WHISPER_USE_OPENVINO
     whisper_openvino_context * ctx_openvino = nullptr;
@@ -957,6 +967,12 @@ struct whisper_context {
     whisper_state * state = nullptr;
 
     std::string path_model; // populated by whisper_init_from_file_with_params()
+
+    whisper_metal4_weights * metal4_weights = nullptr;
+    whisper_metal_dec_weights * metal_dec_weights = nullptr;
+    bool metal_full_offload = false;
+    std::vector<uint8_t> static_suppress_mask;
+    std::vector<int32_t> nst_suppress_ids;
 };
 
 struct whisper_global {
@@ -1021,9 +1037,21 @@ static bool whisper_kv_cache_init(
     return true;
 }
 
-static void whisper_kv_cache_free(struct whisper_kv_cache & cache) {
-    ggml_backend_buffer_free(cache.buffer);
+static void whisper_kv_cache_init_meta(struct whisper_kv_cache & cache, int n_ctx) {
+    cache.head = 0;
+    cache.size = n_ctx;
+    cache.cells.clear();
+    cache.cells.resize(n_ctx);
     cache.buffer = nullptr;
+    cache.k = nullptr;
+    cache.v = nullptr;
+}
+
+static void whisper_kv_cache_free(struct whisper_kv_cache & cache) {
+    if (cache.buffer) {
+        ggml_backend_buffer_free(cache.buffer);
+        cache.buffer = nullptr;
+    }
     cache.k = nullptr;
     cache.v = nullptr;
 }
@@ -1097,7 +1125,9 @@ static void whisper_kv_cache_clear(struct whisper_kv_cache & cache) {
     }
     cache.head = 0;
 
-    ggml_backend_buffer_clear(cache.buffer, 0);
+    if (cache.buffer) {
+        ggml_backend_buffer_clear(cache.buffer, 0);
+    }
 }
 
 static void whisper_kv_cache_seq_rm(
@@ -2501,6 +2531,36 @@ static bool whisper_encode_internal(
 
     const int64_t t_start_us = ggml_time_us();
 
+    if (wstate.ctx_metal4 != nullptr && wctx.params.flash_attn && !whisper_encode_external(wstate)) {
+        const auto & mel_inp = wstate.mel;
+        const int n_ctx = target_n_ctx;
+        wstate.inp_mel.resize((size_t)mel_inp.n_mel * (size_t)(2 * n_ctx));
+        float * dst = wstate.inp_mel.data();
+        memset(dst, 0, wstate.inp_mel.size() * sizeof(float));
+        const int i0 = std::min(mel_offset,           mel_inp.n_len);
+        const int i1 = std::min(mel_offset + 2*n_ctx, mel_inp.n_len);
+        for (int j = 0; j < mel_inp.n_mel; ++j) {
+            for (int i = i0; i < i1; ++i) {
+                dst[(size_t)j * (2 * n_ctx) + (i - i0)] = mel_inp.data[(size_t)j * mel_inp.n_len + i];
+            }
+        }
+        if (!whisper_metal4_encode_with_cross(
+                wstate.ctx_metal4,
+                wstate.inp_mel.data(),
+                n_ctx,
+                wstate.kv_cross.k,
+                wstate.kv_cross.v,
+                wstate.ctx_metal_dec)) {
+            return false;
+        }
+        wstate.encoded_mel_gen    = wstate.mel_generation;
+        wstate.encoded_mel_offset = mel_offset;
+        wstate.encoded_audio_ctx  = target_n_ctx;
+        wstate.t_encode_us += ggml_time_us() - t_start_us;
+        wstate.n_encode++;
+        return !(abort_callback && abort_callback(abort_callback_data));
+    }
+
     // conv
     {
         auto & sched = wstate.sched_conv.sched;
@@ -2601,6 +2661,12 @@ static bool whisper_encode_internal(
         }
 
         if (!ggml_graph_compute_helper(sched, gf, n_threads)) {
+            return false;
+        }
+    }
+
+    if (wstate.ctx_metal_dec != nullptr && wctx.params.flash_attn) {
+        if (!whisper_metal_dec_set_cross_from_ggml(wstate.ctx_metal_dec, wstate.kv_cross.k, wstate.kv_cross.v, target_n_ctx)) {
             return false;
         }
     }
@@ -3012,7 +3078,9 @@ static bool whisper_decode_internal(
               const int   n_threads,
                    bool   save_alignment_heads_QKs,
     ggml_abort_callback   abort_callback,
-                   void * abort_callback_data) {
+                   void * abort_callback_data,
+                    int   sot_tok_idx = -1,
+                  float * no_speech_prob_out = nullptr) {
     const int64_t t_start_us = ggml_time_us();
 
     const auto & model   = wctx.model;
@@ -3038,6 +3106,58 @@ static bool whisper_decode_internal(
 
         //kv_self.n = std::min((int32_t) hparams.n_text_ctx, std::max(32, whisper_kv_cache_cell_max(kv_self)));
         //printf("n_tokens = %5d, kv_self.head = %5d, kv_self.n = %5d, seq_id = %5d\n", batch.n_tokens, kv_self.head, kv_self.n, batch.seq_id[0][0]);
+    }
+
+    if (wstate.ctx_metal_dec != nullptr && wctx.params.flash_attn && !save_alignment_heads_QKs) {
+        auto & kv_self = wstate.kv_self;
+        const int n_kv = (int)kv_self.n;
+        wstate.dec_cell_pos.resize(n_kv);
+        wstate.dec_cell_mask.resize(n_kv);
+        for (int i = 0; i < n_kv; ++i) {
+            wstate.dec_cell_pos[i] = kv_self.cells[i].pos;
+            uint32_t mask = 0;
+            for (const auto sid : kv_self.cells[i].seq_id) {
+                if (sid >= 0 && sid < 32) mask |= (1u << sid);
+            }
+            wstate.dec_cell_mask[i] = mask;
+        }
+        std::vector<int32_t> pos_i32(n_tokens), seq_i32(n_tokens);
+        for (int i = 0; i < n_tokens; ++i) {
+            pos_i32[i] = batch.pos[i];
+            seq_i32[i] = batch.seq_id[i][0];
+        }
+        logits_out.resize((size_t)n_tokens * (size_t)n_vocab);
+        if (!whisper_metal_dec_decode(
+                wstate.ctx_metal_dec,
+                n_tokens,
+                batch.token,
+                pos_i32.data(),
+                seq_i32.data(),
+                batch.logits,
+                (int)kv_self.size,
+                (int)kv_self.head,
+                n_kv,
+                wstate.dec_cell_pos.data(),
+                wstate.dec_cell_mask.data(),
+                logits_out.data(),
+                0,
+                nullptr,
+                nullptr,
+                sot_tok_idx,
+                no_speech_prob_out)) {
+            return false;
+        }
+        if (batch.n_tokens == 1) {
+            wstate.t_decode_us += ggml_time_us() - t_start_us;
+            wstate.n_decode++;
+        } else if (batch.n_tokens < 16) {
+            wstate.t_batchd_us += ggml_time_us() - t_start_us;
+            wstate.n_batchd += n_tokens;
+        } else {
+            wstate.t_prompt_us += ggml_time_us() - t_start_us;
+            wstate.n_prompt += n_tokens;
+        }
+        return !(abort_callback && abort_callback(abort_callback_data));
     }
 
     // decoder
@@ -3548,8 +3668,36 @@ static std::string whisper_openvino_get_path_cache(std::string path_bin) {
 }
 #endif
 
+static void whisper_build_static_suppress_masks(
+        const whisper_context & ctx,
+        std::vector<uint8_t>  & static_mask,
+        std::vector<int32_t>  & nst_ids);
+
 struct whisper_state * whisper_init_state(whisper_context * ctx) {
     whisper_state * state = new whisper_state;
+
+    // Fast path: when both Metal 4 encoder and Metal decoder hold all model weights,
+    // skip ggml Metal backend init, ggml KV caches, and all ggml compute schedulers.
+    if (ctx->metal_full_offload) {
+        state->ctx_metal4 = whisper_metal4_state_init(ctx->metal4_weights);
+        state->ctx_metal_dec = whisper_metal_dec_state_init(ctx->metal_dec_weights, state->ctx_metal4);
+        if (!state->ctx_metal4 || !state->ctx_metal_dec) {
+            WHISPER_LOG_ERROR("%s: failed to init Metal 4 / Metal decoder state\n", __func__);
+            whisper_free_state(state);
+            return nullptr;
+        }
+        state->kv_self_n_dec = 1;
+        whisper_kv_cache_init_meta(state->kv_self, GGML_PAD(ctx->model.hparams.n_text_ctx, 256));
+        state->logits.reserve((size_t)ctx->vocab.n_vocab * 8);
+        state->batch = whisper_batch_init(ctx->model.hparams.n_text_ctx, WHISPER_MAX_DECODERS);
+        state->decoders[0].sequence.tokens.reserve(ctx->model.hparams.n_text_ctx);
+        state->decoders[0].probs.reserve    (ctx->vocab.n_vocab);
+        state->decoders[0].logits.reserve   (ctx->vocab.n_vocab);
+        state->decoders[0].logprobs.reserve (ctx->vocab.n_vocab);
+        state->decoders[0].logits_id.reserve(ctx->model.hparams.n_vocab);
+        state->decoders[0].rng = std::mt19937(0);
+        return state;
+    }
 
     state->backends = whisper_backend_init(ctx->params);
     if (state->backends.empty()) {
@@ -3563,21 +3711,32 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         return nullptr;
     }
 
+    if (ctx->metal4_weights != nullptr) {
+        state->ctx_metal4 = whisper_metal4_state_init(ctx->metal4_weights);
+    }
+    if (ctx->metal_dec_weights != nullptr) {
+        state->ctx_metal_dec = whisper_metal_dec_state_init(ctx->metal_dec_weights, state->ctx_metal4);
+    }
+
     // at this point, we don't know yet how many decoders will be used
     // later during decoding, if more decoders are used, we will recreate the KV cache respectively
     state->kv_self_n_dec = 1;
-    if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
-                ctx->model.hparams.n_text_state,
-                ctx->model.hparams.n_text_layer,
-                GGML_PAD(ctx->model.hparams.n_text_ctx, 256))) {
-        WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
-        whisper_free_state(state);
-        return nullptr;
-    }
+    if (state->ctx_metal_dec != nullptr) {
+        whisper_kv_cache_init_meta(state->kv_self, GGML_PAD(ctx->model.hparams.n_text_ctx, 256));
+    } else {
+        if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
+                    ctx->model.hparams.n_text_state,
+                    ctx->model.hparams.n_text_layer,
+                    GGML_PAD(ctx->model.hparams.n_text_ctx, 256))) {
+            WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
+            whisper_free_state(state);
+            return nullptr;
+        }
 
-    {
-        const size_t memory_size = ggml_nbytes(state->kv_self.k) + ggml_nbytes(state->kv_self.v);
-        WHISPER_LOG_INFO("%s: kv self size  = %7.2f MB\n", __func__, memory_size / 1e6);
+        {
+            const size_t memory_size = ggml_nbytes(state->kv_self.k) + ggml_nbytes(state->kv_self.v);
+            WHISPER_LOG_INFO("%s: kv self size  = %7.2f MB\n", __func__, memory_size / 1e6);
+        }
     }
 
     if (!whisper_kv_cache_init(state->kv_cross, state->backends[0], ctx->itype,
@@ -3594,18 +3753,20 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         WHISPER_LOG_INFO("%s: kv cross size = %7.2f MB\n", __func__, memory_size / 1e6);
     }
 
-    if (!whisper_kv_cache_init(state->kv_pad, state->backends[0], ctx->itype,
-                ctx->model.hparams.n_audio_state,
-                1,
-                GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
-        WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
-        whisper_free_state(state);
-        return nullptr;
-    }
+    if (state->ctx_metal4 == nullptr) {
+        if (!whisper_kv_cache_init(state->kv_pad, state->backends[0], ctx->itype,
+                    ctx->model.hparams.n_audio_state,
+                    1,
+                    GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
+            WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
+            whisper_free_state(state);
+            return nullptr;
+        }
 
-    {
-        const size_t memory_size = ggml_nbytes(state->kv_pad.k) + ggml_nbytes(state->kv_pad.v);
-        WHISPER_LOG_INFO("%s: kv pad  size  = %7.2f MB\n", __func__, memory_size / 1e6);
+        {
+            const size_t memory_size = ggml_nbytes(state->kv_pad.k) + ggml_nbytes(state->kv_pad.v);
+            WHISPER_LOG_INFO("%s: kv pad  size  = %7.2f MB\n", __func__, memory_size / 1e6);
+        }
     }
 
     // [EXPERIMENTAL] Token-level timestamps with DTW
@@ -3664,7 +3825,11 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         WHISPER_LOG_INFO("%s: ANEForge encoder loaded\n", __func__);
     }
 
-    state->logits.reserve(ctx->vocab.n_vocab * ctx->model.hparams.n_text_ctx);
+    if (state->ctx_metal_dec != nullptr) {
+        state->logits.reserve((size_t)ctx->vocab.n_vocab * 8);
+    } else {
+        state->logits.reserve(ctx->vocab.n_vocab * ctx->model.hparams.n_text_ctx);
+    }
 
     state->batch = whisper_batch_init(ctx->model.hparams.n_text_ctx, WHISPER_MAX_DECODERS);
 
@@ -3679,7 +3844,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     state->decoders[0].rng = std::mt19937(0);
 
     // conv allocator
-    {
+    if (state->ctx_metal4 == nullptr) {
         bool ok = whisper_sched_graph_init(state->sched_conv, state->backends,
                 [&]() {
                     return whisper_build_graph_conv(*ctx, *state);
@@ -3695,7 +3860,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     }
 
     // encoder allocator
-    if (!whisper_encode_external(*state)) {
+    if (state->ctx_metal4 == nullptr && !whisper_encode_external(*state)) {
         bool ok = whisper_sched_graph_init(state->sched_encode, state->backends,
                 [&]() {
                     return whisper_build_graph_encoder(*ctx, *state);
@@ -3711,7 +3876,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     }
 
     // cross allocator
-    if (!whisper_cross_external(*state)) {
+    if (state->ctx_metal4 == nullptr && !whisper_cross_external(*state)) {
         bool ok = whisper_sched_graph_init(state->sched_cross, state->backends,
                 [&]() {
                     return whisper_build_graph_cross(*ctx, *state);
@@ -3727,7 +3892,7 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
     }
 
     // decoder allocator
-    {
+    if (state->ctx_metal_dec == nullptr) {
         bool ok = whisper_sched_graph_init(state->sched_decode, state->backends,
                 [&]() {
                     const auto & hparams = ctx->model.hparams;
@@ -3954,6 +4119,103 @@ struct whisper_context * whisper_init_with_params_no_state(struct whisper_model_
 
     loader->close(loader->context);
 
+    whisper_build_static_suppress_masks(*ctx, ctx->static_suppress_mask, ctx->nst_suppress_ids);
+
+    if (ctx->params.use_gpu && ctx->params.flash_attn) {
+        const auto & model = ctx->model;
+        const auto & hp = model.hparams;
+        const auto & vocab = ctx->vocab;
+
+        // Scope the custom INT8/F16 Metal 4 encoder and Q6_0 Metal decoder to
+        // Whisper Large v3 Turbo (128 mels, 32 enc / 4 dec layers, 1280x20),
+        // keeping smaller shipped models (Base/Small) on the untouched ggml path.
+        const bool is_large_v3_turbo =
+            hp.n_mels == 128 &&
+            hp.n_audio_state == 1280 && hp.n_audio_head == 20 && hp.n_audio_layer == 32 &&
+            hp.n_text_state  == 1280 && hp.n_text_head  == 20 && hp.n_text_layer  == 4;
+
+        const bool allow_m4_enc =
+            is_large_v3_turbo &&
+            getenv("ANEFORGE_ENCODER") == nullptr;
+#if !defined(WHISPER_USE_COREML) && !defined(WHISPER_USE_OPENVINO) && !defined(WHISPER_USE_VITISAI)
+        if (allow_m4_enc) {
+            std::vector<whisper_metal4_layer_weights> elayers(hp.n_audio_layer);
+            for (int i = 0; i < hp.n_audio_layer; ++i) {
+                const auto & l = model.layers_encoder[i];
+                elayers[i] = {
+                    l.attn_ln_0_w, l.attn_ln_0_b,
+                    l.attn_q_w, l.attn_q_b, l.attn_k_w, l.attn_v_w, l.attn_v_b,
+                    l.attn_ln_1_w, l.attn_ln_1_b,
+                    l.mlp_ln_w, l.mlp_ln_b,
+                    l.mlp_0_w, l.mlp_0_b, l.mlp_1_w, l.mlp_1_b,
+                };
+            }
+            std::vector<whisper_metal4_cross_weights> clayers(hp.n_text_layer);
+            for (int i = 0; i < hp.n_text_layer; ++i) {
+                const auto & l = model.layers_decoder[i];
+                clayers[i] = { l.cross_attn_k_w, l.cross_attn_v_w, l.cross_attn_v_b };
+            }
+            whisper_metal4_model_desc desc = {
+                hp.n_mels, hp.n_audio_ctx, hp.n_audio_state, hp.n_audio_head,
+                hp.n_audio_layer, hp.n_text_layer, hp.eps,
+                model.e_pe, model.e_conv_1_w, model.e_conv_1_b,
+                model.e_conv_2_w, model.e_conv_2_b, model.e_ln_w, model.e_ln_b,
+                elayers.data(), clayers.data(),
+            };
+            ctx->metal4_weights = whisper_metal4_weights_init(&desc);
+        }
+#else
+        (void)allow_m4_enc;
+#endif
+
+        if (is_large_v3_turbo && !ctx->params.dtw_token_timestamps) {
+            std::vector<whisper_metal_dec_layer_weights> dlayers(hp.n_text_layer);
+            for (int i = 0; i < hp.n_text_layer; ++i) {
+                const auto & l = model.layers_decoder[i];
+                dlayers[i] = {
+                    l.attn_ln_0_w, l.attn_ln_0_b,
+                    l.attn_q_w, l.attn_q_b, l.attn_k_w, l.attn_v_w, l.attn_v_b,
+                    l.attn_ln_1_w, l.attn_ln_1_b,
+                    l.cross_attn_ln_0_w, l.cross_attn_ln_0_b,
+                    l.cross_attn_q_w, l.cross_attn_q_b,
+                    l.cross_attn_ln_1_w, l.cross_attn_ln_1_b,
+                    l.mlp_ln_w, l.mlp_ln_b,
+                    l.mlp_0_w, l.mlp_0_b, l.mlp_1_w, l.mlp_1_b,
+                };
+            }
+            int tok_space = -1;
+            auto it_sp = vocab.token_to_id.find(" ");
+            if (it_sp != vocab.token_to_id.end()) tok_space = it_sp->second;
+
+            whisper_metal_dec_model_desc ddesc = {
+                vocab.n_vocab, hp.n_audio_ctx, hp.n_text_ctx,
+                hp.n_text_state, hp.n_text_head, hp.n_text_layer, hp.eps,
+                vocab.token_eot, vocab.token_solm, vocab.token_nosp, vocab.token_beg, tok_space,
+                ctx->static_suppress_mask.data(),
+                model.d_te, model.d_pe, model.d_ln_w, model.d_ln_b,
+                dlayers.data(),
+                ctx->metal4_weights,
+            };
+            ctx->metal_dec_weights = whisper_metal_dec_weights_init(&ddesc);
+        }
+
+        // When both encoder and decoder are offloaded to our custom Metal engines,
+        // ggml's copy of the model weights is never read again: release it immediately
+        // to cut warm memory footprint by ~700-1500 MB!
+        if (ctx->metal4_weights != nullptr && ctx->metal_dec_weights != nullptr) {
+            for (ggml_backend_buffer_t buf : ctx->model.buffers) {
+                ggml_backend_buffer_free(buf);
+            }
+            ctx->model.buffers.clear();
+            ctx->metal_full_offload = true;
+        }
+#ifdef __APPLE__
+        if (ctx->metal4_weights != nullptr || ctx->metal_dec_weights != nullptr) {
+            malloc_zone_pressure_relief(nullptr, 0);
+        }
+#endif
+    }
+
     return ctx;
 }
 
@@ -4052,6 +4314,16 @@ void whisper_free_state(struct whisper_state * state) {
             state->ctx_aneforge = nullptr;
         }
 
+        if (state->ctx_metal_dec != nullptr) {
+            whisper_metal_dec_state_free(state->ctx_metal_dec);
+            state->ctx_metal_dec = nullptr;
+        }
+
+        if (state->ctx_metal4 != nullptr) {
+            whisper_metal4_state_free(state->ctx_metal4);
+            state->ctx_metal4 = nullptr;
+        }
+
 #ifdef WHISPER_USE_OPENVINO
         if (state->ctx_openvino != nullptr) {
             whisper_openvino_free(state->ctx_openvino);
@@ -4091,6 +4363,18 @@ void whisper_free_state(struct whisper_state * state) {
 
 void whisper_free(struct whisper_context * ctx) {
     if (ctx) {
+        whisper_free_state(ctx->state);
+        ctx->state = nullptr;
+
+        if (ctx->metal_dec_weights != nullptr) {
+            whisper_metal_dec_weights_free(ctx->metal_dec_weights);
+            ctx->metal_dec_weights = nullptr;
+        }
+        if (ctx->metal4_weights != nullptr) {
+            whisper_metal4_weights_free(ctx->metal4_weights);
+            ctx->metal4_weights = nullptr;
+        }
+
         for (ggml_context * context : ctx->model.ctxs) {
             ggml_free(context);
         }
@@ -4098,8 +4382,6 @@ void whisper_free(struct whisper_context * ctx) {
         for (ggml_backend_buffer_t buf : ctx->model.buffers) {
             ggml_backend_buffer_free(buf);
         }
-
-        whisper_free_state(ctx->state);
 
         delete ctx;
     }
@@ -6410,6 +6692,48 @@ static const std::vector<std::string> non_speech_tokens = {
     "♪♪♪","♩", "♪", "♫", "♬", "♭", "♮", "♯"
 };
 
+static void whisper_build_static_suppress_masks(
+        const whisper_context & ctx,
+        std::vector<uint8_t>  & static_mask,
+        std::vector<int32_t>  & nst_ids) {
+    const auto & vocab = ctx.vocab;
+    const int n_vocab = vocab.n_vocab;
+    static_mask.assign((size_t)n_vocab, 0);
+    nst_ids.clear();
+
+    auto mark = [&](int id, uint8_t bit) {
+        if (id >= 0 && id < n_vocab) static_mask[id] |= bit;
+    };
+
+    // Bit 0: always suppressed special tokens
+    mark(vocab.token_not, 1);
+    mark(vocab.token_sot, 1);
+    mark(vocab.token_nosp, 1);
+    mark(vocab.token_translate, 1);
+    mark(vocab.token_transcribe, 1);
+    mark(vocab.token_prev, 1);
+    for (size_t i = 0; i < g_lang.size(); ++i) {
+        mark(whisper_token_lang(const_cast<whisper_context *>(&ctx), (int)i), 1);
+    }
+
+    // Bit 1: non-speech tokens (suppress_nst)
+    auto add_nst = [&](const std::string & s) {
+        auto it = vocab.token_to_id.find(s);
+        if (it != vocab.token_to_id.end() && it->second >= 0 && it->second < n_vocab) {
+            if ((static_mask[it->second] & 2) == 0) {
+                static_mask[it->second] |= 2;
+                nst_ids.push_back(it->second);
+            }
+        }
+    };
+    for (const std::string & tok : non_speech_tokens) {
+        add_nst(tok);
+        add_nst(" " + tok);
+    }
+    add_nst(" -");
+    add_nst(" '");
+}
+
 static void whisper_compute_logprobs_and_probs(
                 const std::vector<float> & logits,
                               const int    n_logits,
@@ -6490,6 +6814,8 @@ static void whisper_process_logits(
 
     const bool is_initial = tokens_cur.size() == 0;
     const int  n_logits   = vocab.id_to_token.size();
+
+    decoder.has_gpu_topk = false;
 
     WHISPER_ASSERT(n_logits == ctx.vocab.n_vocab);
 
@@ -6578,24 +6904,10 @@ static void whisper_process_logits(
             }
         }
 
-        // suppress non-speech tokens
-        // ref: https://github.com/openai/whisper/blob/7858aa9c08d98f75575035ecd6481f462d66ca27/whisper/tokenizer.py#L224-L253
+        // suppress non-speech tokens (precomputed IDs!)
         if (params.suppress_nst) {
-            for (const std::string & token : non_speech_tokens) {
-                const std::string suppress_tokens[] = {token, " " + token};
-                for (const std::string & suppress_token : suppress_tokens) {
-                    if (vocab.token_to_id.find(suppress_token) != vocab.token_to_id.end()) {
-                        logits[vocab.token_to_id.at(suppress_token)] = -INFINITY;
-                    }
-                }
-            }
-
-            // allow hyphens "-" and single quotes "'" between words, but not at the beginning of a word
-            if (vocab.token_to_id.find(" -") != vocab.token_to_id.end()) {
-                logits[vocab.token_to_id.at(" -")] = -INFINITY;
-            }
-            if (vocab.token_to_id.find(" '") != vocab.token_to_id.end()) {
-                logits[vocab.token_to_id.at(" '")] = -INFINITY;
+            for (const int32_t id : ctx.nst_suppress_ids) {
+                logits[id] = -INFINITY;
             }
         }
 
@@ -6756,6 +7068,10 @@ static whisper_token_data whisper_sample_token(
             whisper_context & ctx,
       const whisper_decoder & decoder,
                        bool   best) {
+    if (best && decoder.has_gpu_topk && !decoder.gpu_topk.empty()) {
+        return decoder.gpu_topk[0];
+    }
+
     whisper_token_data result = {
         0, 0, 0.0f, 0.0f, 0.0f, 0.0f, -1, -1, -1, 0.0f,
     };
@@ -6826,6 +7142,11 @@ static std::vector<whisper_token_data> whisper_sample_token_topk(
 
     std::vector<whisper_token_data> result;
     if (k <= 0 || n_logits <= 0) {
+        return result;
+    }
+    if (temperature < 1e-6f && decoder.has_gpu_topk && (int)decoder.gpu_topk.size() >= std::min(k, n_logits)) {
+        const int top_k = std::min(k, (int)decoder.gpu_topk.size());
+        result.assign(decoder.gpu_topk.begin(), decoder.gpu_topk.begin() + top_k);
         return result;
     }
     result.reserve(k);
@@ -7493,7 +7814,9 @@ int whisper_full_with_state(
                     // overallocate to workaround KV cache fragmentation issues
                     const int factor = n_decoders_cur > 1 ? n_decoders_cur + 2 : 1;
 
-                    if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
+                    if (state->ctx_metal_dec != nullptr) {
+                        whisper_kv_cache_init_meta(state->kv_self, GGML_PAD(ctx->model.hparams.n_text_ctx, 256)*factor);
+                    } else if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
                                 ctx->model.hparams.n_text_state,
                                 ctx->model.hparams.n_text_layer,
                                 GGML_PAD(ctx->model.hparams.n_text_ctx, 256)*factor)) {
@@ -7509,21 +7832,147 @@ int whisper_full_with_state(
 
                 whisper_batch_prep_legacy(state->batch, prompt.data(), prompt.size(), 0, 0);
 
-                if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
+                const int sot_idx = (prompt.size() >= prompt_init.size() &&
+                                     prompt[prompt.size() - prompt_init.size()] == ctx->vocab.token_sot)
+                                  ? (int)(prompt.size() - prompt_init.size())
+                                  : 0;
+                const int req_topk0 = (params.strategy == whisper_sampling_strategy::WHISPER_SAMPLING_BEAM_SEARCH)
+                                    ? params.beam_search.beam_size : 1;
+                const bool use_step0_gpu_topk =
+                    state->ctx_metal_dec != nullptr &&
+                    ctx->params.flash_attn &&
+                    prompt.size() > 1 &&
+                    t_cur < 1e-6f &&
+                    params.logits_filter_callback == nullptr &&
+                    params.suppress_regex == nullptr &&
+                    params.n_grammar_rules == 0 &&
+                    req_topk0 >= 1 && req_topk0 <= WHISPER_METAL_DEC_MAX_TOPK &&
+                    getenv("VOX_DEC_NO_GPU_TOPK") == nullptr;
+
+                if (use_step0_gpu_topk) {
+                    const int64_t t_dec0 = ggml_time_us();
+                    auto & kv_self = state->kv_self;
+                    if (!whisper_kv_cache_find_slot(kv_self, state->batch)) {
+                        WHISPER_LOG_ERROR("%s: failed to find KV slot (step0)\n", __func__);
+                        return -8;
+                    }
+                    const uint32_t pad = whisper_kv_cache_get_padding(*ctx);
+                    kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(whisper_kv_cache_cell_max(kv_self), pad)));
+
+                    const int n_kv = (int)kv_self.n;
+                    state->dec_cell_pos.resize(n_kv);
+                    state->dec_cell_mask.resize(n_kv);
+                    for (int ci = 0; ci < n_kv; ++ci) {
+                        state->dec_cell_pos[ci] = kv_self.cells[ci].pos;
+                        uint32_t mask = 0;
+                        for (const auto sid : kv_self.cells[ci].seq_id) {
+                            if (sid >= 0 && sid < 32) mask |= (1u << sid);
+                        }
+                        state->dec_cell_mask[ci] = mask;
+                    }
+                    const int n_toks = state->batch.n_tokens;
+                    std::vector<int32_t> pos_i32(n_toks), seq_i32(n_toks);
+                    for (int k = 0; k < n_toks; ++k) {
+                        pos_i32[k] = state->batch.pos[k];
+                        seq_i32[k] = state->batch.seq_id[k][0];
+                    }
+
+                    const auto & vocab = ctx->vocab;
+                    const auto & decoder0 = state->decoders[0];
+                    const auto & toks = decoder0.sequence.tokens;
+                    const bool is_initial = toks.empty();
+                    const bool last_ts = !toks.empty() && toks.back().id >= vocab.token_beg;
+                    const bool pen_ts  = toks.size() < 2 || toks[toks.size() - 2].id >= vocab.token_beg;
+                    const float precision = float(WHISPER_CHUNK_SIZE) / ctx->model.hparams.n_audio_ctx;
+                    whisper_metal_dec_beam_filter f0 = {};
+                    f0.suppress_blank = (params.suppress_blank && is_initial) ? 1 : 0;
+                    f0.no_timestamps  = params.no_timestamps ? 1 : 0;
+                    f0.force_eot      = (!params.no_timestamps && !params.single_segment && params.max_tokens > 0 && (int)toks.size() >= params.max_tokens) ? 1 : 0;
+                    f0.suppress_ts    = (last_ts && pen_ts) ? 1 : 0;
+                    f0.suppress_text  = (last_ts && !pen_ts) ? 1 : 0;
+                    f0.suppress_solm  = (!params.tdrz_enable) ? 1 : 0;
+                    f0.suppress_nst   = params.suppress_nst ? 1 : 0;
+                    f0.ts_min_id      = decoder0.has_ts ? (vocab.token_beg + decoder0.seek_delta / 2) : vocab.token_beg;
+                    f0.ts_max_id      = (is_initial && params.max_initial_ts > 0.0f)
+                                      ? (vocab.token_beg + (int)std::round(params.max_initial_ts / precision))
+                                      : (vocab.n_vocab - 1);
+
+                    float chunk_nosp_prob = 0.0f;
+                    whisper_metal_dec_topk_out o0;
+                    if (!whisper_metal_dec_decode(
+                            state->ctx_metal_dec,
+                            n_toks,
+                            state->batch.token,
+                            pos_i32.data(),
+                            seq_i32.data(),
+                            state->batch.logits,
+                            (int)kv_self.size,
+                            (int)kv_self.head,
+                            n_kv,
+                            state->dec_cell_pos.data(),
+                            state->dec_cell_mask.data(),
+                            nullptr,
+                            req_topk0,
+                            &f0,
+                            &o0,
+                            sot_idx,
+                            &chunk_nosp_prob)) {
+                        WHISPER_LOG_ERROR("%s: failed to decode (step0 gpu topk)\n", __func__);
+                        return -8;
+                    }
+                    const int64_t dt_us = ggml_time_us() - t_dec0;
+                    if (n_toks == 1)      { state->t_decode_us += dt_us; state->n_decode++; }
+                    else if (n_toks < 16) { state->t_batchd_us += dt_us; state->n_batchd += n_toks; }
+                    else                  { state->t_prompt_us += dt_us; state->n_prompt += n_toks; }
+
+                    state->no_speech_prob = chunk_nosp_prob;
+
+                    state->decoders[0].i_batch = prompt.size() - 1;
+                    state->decoders[0].gpu_topk.resize(o0.count);
+                    for (int r = 0; r < o0.count; ++r) {
+                        whisper_token_data td = {
+                            o0.top_id[r], o0.best_ts_id, o0.top_prob[r], o0.top_logprob[r],
+                            o0.pt, o0.ptsum, -1, -1, -1, 0.0f
+                        };
+                        if (td.id >= vocab.token_beg) {
+                            td.tid = td.id;
+                            td.pt  = td.p;
+                        }
+                        state->decoders[0].gpu_topk[r] = td;
+                    }
+                    state->decoders[0].has_gpu_topk = true;
+                    for (int j = 1; j < n_decoders_cur; ++j) {
+                        auto & decoder = state->decoders[j];
+                        whisper_kv_cache_seq_cp(state->kv_self, 0, j, -1, -1);
+                        decoder.gpu_topk     = state->decoders[0].gpu_topk;
+                        decoder.has_gpu_topk = true;
+                    }
+                } else {
+                const bool use_metal_dec_nosp =
+                    state->ctx_metal_dec != nullptr && ctx->params.flash_attn;
+                float chunk_nosp_prob = 0.0f;
+                if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false,
+                        params.abort_callback, params.abort_callback_user_data,
+                        use_metal_dec_nosp ? sot_idx : -1,
+                        use_metal_dec_nosp ? &chunk_nosp_prob : nullptr)) {
                     WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
                     return -8;
                 }
 
                 // Calculate no_speech probability after first decode.
                 // This has to be done before any logit filtering. Hence we cannot use the probs from the whisper_process_logits.
-                {
+                if (use_metal_dec_nosp) {
+                    state->no_speech_prob = chunk_nosp_prob;
+                } else {
                     const int n_logits = ctx->vocab.id_to_token.size();
-                    std::vector<float> logprobs(n_logits);
-                    std::vector<float> probs(n_logits);
-
-                    whisper_compute_logprobs(state->logits, n_logits, logprobs);
-                    whisper_compute_probs(state->logits, n_logits, logprobs, probs);
-                    state->no_speech_prob = probs[whisper_token_nosp(ctx)];
+                    const int nosp_id = whisper_token_nosp(ctx);
+                    const float * l = state->logits.data();
+                    float lmax = -INFINITY;
+                    for (int k = 0; k < n_logits; ++k) if (l[k] > lmax) lmax = l[k];
+                    double sum_e = 0.0;
+                    for (int k = 0; k < n_logits; ++k) if (l[k] > -INFINITY) sum_e += expf(l[k] - lmax);
+                    const float lse = (float)(log(sum_e) + lmax);
+                    state->no_speech_prob = (l[nosp_id] > -INFINITY) ? expf(l[nosp_id] - lse) : 0.0f;
                 }
 
                 {
@@ -7538,12 +7987,14 @@ int whisper_full_with_state(
 
                         whisper_kv_cache_seq_cp(state->kv_self, 0, j, -1, -1);
 
+                        decoder.has_gpu_topk = false;
                         memcpy(decoder.probs.data(),    state->decoders[0].probs.data(),    decoder.probs.size()*sizeof(decoder.probs[0]));
                         memcpy(decoder.logits.data(),   state->decoders[0].logits.data(),   decoder.logits.size()*sizeof(decoder.logits[0]));
                         memcpy(decoder.logprobs.data(), state->decoders[0].logprobs.data(), decoder.logprobs.size()*sizeof(decoder.logprobs[0]));
                     }
 
                     state->t_sample_us += ggml_time_us() - t_start_sample_us;
+                }
                 }
             }
 
@@ -7806,6 +8257,120 @@ int whisper_full_with_state(
 
                     assert(batch.n_tokens > 0);
 
+                    const int req_topk = (params.strategy == whisper_sampling_strategy::WHISPER_SAMPLING_BEAM_SEARCH)
+                                       ? params.beam_search.beam_size : 1;
+                    const bool use_gpu_topk =
+                        state->ctx_metal_dec != nullptr &&
+                        ctx->params.flash_attn &&
+                        t_cur < 1e-6f &&
+                        params.logits_filter_callback == nullptr &&
+                        params.suppress_regex == nullptr &&
+                        params.n_grammar_rules == 0 &&
+                        req_topk >= 1 && req_topk <= WHISPER_METAL_DEC_MAX_TOPK &&
+                        batch.n_tokens <= 8 &&
+                        getenv("VOX_DEC_NO_GPU_TOPK") == nullptr;
+
+                    if (use_gpu_topk) {
+                        const int64_t t_dec0 = ggml_time_us();
+                        auto & kv_self = state->kv_self;
+                        if (!whisper_kv_cache_find_slot(kv_self, state->batch)) {
+                            WHISPER_LOG_ERROR("%s: failed to find KV slot\n", __func__);
+                            return -9;
+                        }
+                        const uint32_t pad = whisper_kv_cache_get_padding(*ctx);
+                        kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(whisper_kv_cache_cell_max(kv_self), pad)));
+
+                        const int n_kv = (int)kv_self.n;
+                        state->dec_cell_pos.resize(n_kv);
+                        state->dec_cell_mask.resize(n_kv);
+                        for (int ci = 0; ci < n_kv; ++ci) {
+                            state->dec_cell_pos[ci] = kv_self.cells[ci].pos;
+                            uint32_t mask = 0;
+                            for (const auto sid : kv_self.cells[ci].seq_id) {
+                                if (sid >= 0 && sid < 32) mask |= (1u << sid);
+                            }
+                            state->dec_cell_mask[ci] = mask;
+                        }
+
+                        int32_t pos_i32[8], seq_i32[8];
+                        whisper_metal_dec_beam_filter flts[8];
+                        int dec_map[8];
+                        int nb = 0;
+                        const auto & vocab = ctx->vocab;
+                        const float precision = float(WHISPER_CHUNK_SIZE) / ctx->model.hparams.n_audio_ctx;
+                        for (int j = 0; j < n_decoders_cur; ++j) {
+                            auto & decoder = state->decoders[j];
+                            if (decoder.failed || decoder.completed) continue;
+                            const auto & toks = decoder.sequence.tokens;
+                            const bool is_initial = toks.empty();
+                            const bool last_ts = !toks.empty() && toks.back().id >= vocab.token_beg;
+                            const bool pen_ts  = toks.size() < 2 || toks[toks.size() - 2].id >= vocab.token_beg;
+                            whisper_metal_dec_beam_filter f = {};
+                            f.suppress_blank = (params.suppress_blank && is_initial) ? 1 : 0;
+                            f.no_timestamps  = params.no_timestamps ? 1 : 0;
+                            f.force_eot      = (!params.no_timestamps && !params.single_segment && params.max_tokens > 0 && (int)toks.size() >= params.max_tokens) ? 1 : 0;
+                            f.suppress_ts    = (last_ts && pen_ts) ? 1 : 0;
+                            f.suppress_text  = (last_ts && !pen_ts) ? 1 : 0;
+                            f.suppress_solm  = (!params.tdrz_enable) ? 1 : 0;
+                            f.suppress_nst   = params.suppress_nst ? 1 : 0;
+                            f.ts_min_id      = decoder.has_ts ? (vocab.token_beg + decoder.seek_delta / 2) : vocab.token_beg;
+                            f.ts_max_id      = (is_initial && params.max_initial_ts > 0.0f)
+                                             ? (vocab.token_beg + (int)std::round(params.max_initial_ts / precision))
+                                             : (vocab.n_vocab - 1);
+                            pos_i32[nb] = state->batch.pos[nb];
+                            seq_i32[nb] = state->batch.seq_id[nb][0];
+                            flts[nb]    = f;
+                            dec_map[nb] = j;
+                            nb++;
+                        }
+                        whisper_metal_dec_topk_out outs[8];
+                        if (!whisper_metal_dec_decode(
+                                state->ctx_metal_dec,
+                                nb,
+                                state->batch.token,
+                                pos_i32,
+                                seq_i32,
+                                state->batch.logits,
+                                (int)kv_self.size,
+                                (int)kv_self.head,
+                                n_kv,
+                                state->dec_cell_pos.data(),
+                                state->dec_cell_mask.data(),
+                                nullptr,
+                                req_topk,
+                                flts,
+                                outs,
+                                -1,
+                                nullptr)) {
+                            WHISPER_LOG_ERROR("%s: failed to decode (gpu topk)\n", __func__);
+                            return -9;
+                        }
+                        const int64_t dt_us = ggml_time_us() - t_dec0;
+                        if (nb == 1) { state->t_decode_us += dt_us; state->n_decode++; }
+                        else         { state->t_batchd_us += dt_us; state->n_batchd += nb; }
+
+                        if (params.abort_callback && params.abort_callback(params.abort_callback_user_data)) {
+                            return -9;
+                        }
+
+                        for (int k = 0; k < nb; ++k) {
+                            auto & decoder = state->decoders[dec_map[k]];
+                            const auto & o = outs[k];
+                            decoder.gpu_topk.resize(o.count);
+                            for (int r = 0; r < o.count; ++r) {
+                                whisper_token_data td = {
+                                    o.top_id[r], o.best_ts_id, o.top_prob[r], o.top_logprob[r],
+                                    o.pt, o.ptsum, -1, -1, -1, 0.0f
+                                };
+                                if (td.id >= vocab.token_beg) {
+                                    td.tid = td.id;
+                                    td.pt  = td.p;
+                                }
+                                decoder.gpu_topk[r] = td;
+                            }
+                            decoder.has_gpu_topk = true;
+                        }
+                    } else {
                     if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
                         WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
                         return -9;
@@ -7878,6 +8443,7 @@ int whisper_full_with_state(
                     }
 
                     state->t_sample_us += ggml_time_us() - t_start_sample_us;
+                    }
                 }
             }
 
