@@ -89,6 +89,7 @@ pub struct Retry {
     pub target: Target,
     pub target_identity: TargetIdentity,
     pub is_command: bool,
+    pub is_practice: bool,
     pub selected_text: Option<String>,
     pub screen_context: Option<String>,
     /// Shared with the settings observer so opting out at any point (including

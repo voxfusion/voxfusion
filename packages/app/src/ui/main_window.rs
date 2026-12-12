@@ -149,7 +149,6 @@ impl MainView {
                 this.ready = true;
                 log::info!(target: "app", "ready");
                 this.sync_onboarding(window, cx);
-                this.show_route(this.route, window, cx);
                 let update_notification = cx.new(UpdateNotification::new);
                 if std::mem::take(&mut this.check_for_updates_when_ready) {
                     update_notification
@@ -201,17 +200,26 @@ impl MainView {
 
         if self.show_onboarding(cx) {
             if self.onboarding.is_none() {
+                self.page = None;
                 let step = SettingsStore::get(cx).onboarding_step;
                 self.onboarding = Some(cx.new(|cx| OnboardingWizard::new(step, window, cx)));
             }
         } else {
             self.onboarding = None;
+            if self.page.is_none() {
+                self.show_route(self.route, window, cx);
+            }
         }
     }
 
     fn show_route(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         let same_section = std::mem::discriminant(&route) == std::mem::discriminant(&self.route);
         self.route = route;
+        // Pages report a view when mounted. Remember navigation until the
+        // splash screen and onboarding are out of the way.
+        if !self.ready || self.onboarding.is_some() {
+            return;
+        }
 
         match (&self.page, route) {
             (Some(Page::Dictionary(page)), Route::Dictionary(tab)) if same_section => {

@@ -1,4 +1,13 @@
 //! Anonymous usage analytics, sent to PostHog unless Do Not Track is set.
+//!
+//! The VoxFusion dashboard counts installations using the local analytics_id.
+//! Filter by the event property product=voxfusion and break down app_version
+//! on events. This project also receives Request Eagle's app_opened events.
+//!
+//! Active use requires transcription_created with mode=dictation and
+//! inserted=true. Keep capture in the voice controller. Through v0.14.3 the
+//! Home page reported this event, missing background use and counting practice.
+//! Only launch and onboarding history can span that change reliably.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use gpui_kit::{App, Global};
@@ -102,12 +111,18 @@ pub fn capture(cx: &App, event: &str, properties: &[(&str, Value)]) {
         return;
     };
 
+    // This project also receives events from other desktop apps. Keep the
+    // product and platform on every event, independent of person profiles.
+    let mut properties: Map<_, _> = properties
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect();
+    properties.insert("product".into(), "voxfusion".into());
+    properties.insert("platform".into(), std::env::consts::OS.into());
+
     let _ = analytics.events.send(Event {
         name: event.to_string(),
-        properties: properties
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.clone()))
-            .collect(),
+        properties,
         captured_at: Utc::now(),
     });
 }
