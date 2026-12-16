@@ -5,7 +5,7 @@ description: "VoxFusion is a free, open-source, offline dictation app for Mac an
 
 Dragon Professional is the long-standing benchmark for professional dictation, but its price and platform restrictions push many users to look for something better. VoxFusion is a free, open-source alternative that runs entirely offline on both Mac and Windows, keeping every word on your device.
 
-> **Answer capsule:** VoxFusion is a free, open-source dictation tool licensed under the MIT License. It runs local AI models on macOS and Windows with no internet connection, no account, and no subscription. Whisper runs on both platforms and supports 99 languages; Parakeet and Qwen3-ASR are currently macOS only. VoxFusion supports per-app custom dictionaries and types into any app without plugins, making it a direct replacement for Dragon Professional at zero cost.
+> **Quick answer:** VoxFusion is a free, open-source dictation tool licensed under the MIT License. It runs local AI models on macOS and Windows with no internet connection, no account, and no subscription. Whisper runs on both platforms and supports 99 languages; Parakeet and Qwen3-ASR are currently macOS only. VoxFusion supports per-app custom dictionaries and types into any app without plugins, making it a direct replacement for Dragon Professional at zero cost.
 
 ## Why do professionals look for a Dragon Professional alternative in the first place?
 
@@ -13,7 +13,7 @@ For Mac users, healthcare workers on mixed-OS networks, or anyone evaluating the
 
 Privacy is the second major concern. Cloud-connected dictation tools can create compliance risk for anyone handling patient records, legal documents, or confidential business information. Professionals in those fields need a solution where audio never leaves the device, not just a vendor's promise that data is handled carefully.
 
-The combination of cost, potential platform limitations, and cloud exposure drives a large group of buyers to search for alternatives every month.
+The combination of cost, platform limitations, and cloud exposure drives a large group of buyers to search for alternatives every month.
 
 ## How does VoxFusion compare to Dragon Professional on price, platform, and privacy?
 
@@ -23,9 +23,9 @@ The table below puts the two products side by side on the criteria buyers ask ab
 |---|---|---|
 | Price | Paid, proprietary license | Free, no paid plans |
 | License | Proprietary | MIT License (open source) |
-| macOS support | Not confirmed by available sources | Yes (Apple Silicon and Intel, macOS 11+) |
+| macOS support | No (discontinued; Windows only) | Yes (Apple Silicon and Intel, macOS 11+) |
 | Windows support | Yes | Yes (Windows 10 1903+ and Windows 11, 64-bit) |
-| Audio sent to servers | Not confirmed by available sources | Never |
+| Audio sent to servers | Local on desktop; cloud on Anywhere plans | Never |
 | Source code available | No | Yes, on GitHub |
 
 VoxFusion's [Terms of Use](https://voxfusion.io/terms/) confirm that the service is provided free of charge with no paid plans, subscriptions, or in-app purchases, and that no account, sign-up, email, or payment information is required.
@@ -129,4 +129,4 @@ Audio recordings stay on your device and are never uploaded. By default, VoxFusi
 
 ## Next steps
 
-If the cost, potential platform limitations, or cloud exposure of Dragon Professional has been holding you back, VoxFusion removes all three barriers at once. It is free, cross-platform, and keeps every word on your device under your sole control. Visit [voxfusion.io/download](https://voxfusion.io/download/) to download the installer for your Mac or Windows machine, choose a speech model that fits your hardware, and start dictating offline today. If you want to review the full privacy and security architecture before deploying in a healthcare or legal environment, the [VoxFusion privacy page](https://voxfusion.io/privacy/) and [security page](https://voxfusion.io/security/) cover every detail.
+If the cost, platform limitations, or cloud exposure of Dragon Professional has been holding you back, VoxFusion removes all three barriers at once. It is free, cross-platform, and keeps every word on your device under your sole control. Visit [voxfusion.io/download](https://voxfusion.io/download/) to download the installer for your Mac or Windows machine, choose a speech model that fits your hardware, and start dictating offline today. If you want to review the full privacy and security architecture before deploying in a healthcare or legal environment, the [VoxFusion privacy page](https://voxfusion.io/privacy/) and [security page](https://voxfusion.io/security/) cover every detail.
