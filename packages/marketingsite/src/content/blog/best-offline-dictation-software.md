@@ -56,9 +56,9 @@ For anyone evaluating total cost of ownership, this matters in a few concrete wa
 - There is no monthly or annual fee to budget for.
 - There is no vendor lock-in through a subscription that can be cancelled or repriced.
 - The MIT License means you can inspect, modify, and redistribute the source code.
-- Because the Rights Holder provides the service free of charge with no paid plans, the cost of switching away is also zero.
+- Because VoxFusion is provided free of charge with no paid plans, the cost of switching away is also zero.
 
-The only upfront cost is disk space for the model you choose, which ranges from about 148 MB for the smallest Whisper model to about 1.49 GB for the largest Qwen3-ASR model.
+The only upfront cost is disk space for the model you choose, which ranges from about 148 MB for the smallest Whisper model to about 1.5 GB for the largest Whisper model.
 
 ## What tools support voice typing in any application without relying on cloud transcription?
 
@@ -116,7 +116,7 @@ A few additional points to check:
 
 - **Chip-specific models:** Parakeet and Qwen3-ASR are currently macOS-only. Windows users are limited to Whisper models.
 - **Performance:** Transcription runs fastest on Apple Silicon.
-- **Storage:** Plan for at least 148 MB for the smallest Whisper model, up to 1.49 GB for the largest Qwen3-ASR model.
+- **Storage:** Plan for at least 148 MB for the smallest Whisper model, up to about 1.5 GB for the largest Whisper model.
 - **Permissions on macOS:** macOS requires microphone access to record and Accessibility permission to insert text into other apps. Optional features may also request System Audio Recording and Automation permissions.
 - **Windows installation:** No administrator privileges are required to install or operate VoxFusion. Windows updates are installed manually by downloading a new release from GitHub.
 
@@ -132,7 +132,7 @@ For professionals who handle sensitive material, such as healthcare workers docu
 Yes. After you download a model once, VoxFusion transcribes speech entirely on your device with no internet connection required. The download itself requires a connection, but all subsequent dictation is fully offline. Model sizes range from about 148 MB to about 1.5 GB depending on which model you choose.
 
 **Is VoxFusion really free, or are there hidden paid tiers?**
-VoxFusion is free with no paid plans, subscriptions, or in-app purchases. It is open-source under the MIT License. You need no account, no email, and no payment information. The Rights Holder provides the service free of charge, and the MIT License means you can also inspect and modify the source code.
+VoxFusion is free with no paid plans, subscriptions, or in-app purchases. It is open-source under the MIT License. You need no account, no email, and no payment information. The app is provided free of charge, and the MIT License means you can also inspect and modify the source code.
 
 **Which apps can I dictate into with VoxFusion?**
 If you can type in an app, you can dictate into it. VoxFusion requires no plugins. On macOS it pastes at the cursor and restores your previous clipboard; on Windows it types Unicode characters directly. A safe-paste check confirms the correct window and field still have focus before inserting text.
