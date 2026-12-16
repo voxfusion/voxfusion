@@ -1,0 +1,587 @@
+---
+import { render } from "astro:content";
+import { defaultLang, getLocalizedPath, useTranslations } from "../../i18n/utils";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import { type BlogPost, formatBlogDate, getPublishedBlogPosts } from "../../lib/blog";
+import { blogPostingSchema, breadcrumbSchema, faqPageSchema, schemaGraph } from "../../seo";
+
+export async function getStaticPaths() {
+	const posts = await getPublishedBlogPosts();
+	return posts.map((post, index) => ({
+		params: { slug: post.slug },
+		props: {
+			post,
+			prevPost: posts[index + 1] ?? null,
+			nextPost: posts[index - 1] ?? null,
+		},
+	}));
+}
+
+interface Props {
+	post: BlogPost;
+	prevPost: BlogPost | null;
+	nextPost: BlogPost | null;
+}
+
+const { post, prevPost, nextPost } = Astro.props;
+const { Content } = await render(post.entry);
+
+const lang = defaultLang;
+const t = useTranslations(lang);
+const pageTitle = `${post.title} - VoxFusion`;
+const pageDescription = post.description || t("blog.meta.description");
+const blogHref = getLocalizedPath("/blog/", lang);
+const downloadHref = getLocalizedPath("/download/", lang);
+
+const showUpdated = Boolean(
+	post.updatedDate &&
+		(!post.pubDate || formatBlogDate(post.updatedDate) !== formatBlogDate(post.pubDate))
+);
+
+const schemas: Record<string, unknown>[] = [
+	blogPostingSchema({
+		title: post.title,
+		description: pageDescription,
+		url: post.url,
+		image: post.image,
+		pubDate: post.pubDate,
+		updatedDate: post.updatedDate,
+		author: post.author,
+		tags: post.tags,
+	}),
+	breadcrumbSchema([
+		{ name: "Home", path: "/" },
+		{ name: t("blog.title"), path: "/blog/" },
+		{ name: post.title, path: post.url },
+	]),
+];
+
+if (post.faq.length > 0) {
+	schemas.push(faqPageSchema(post.faq));
+}
+
+const schema = schemaGraph(...schemas);
+---
+
+<BaseLayout
+	title={pageTitle}
+	description={pageDescription}
+	lang={lang}
+	type="article"
+	schema={schema}
+	image={post.image}
+	imageAlt={post.imageAlt}
+	publishedTime={post.pubDate?.toISOString()}
+	modifiedTime={(post.updatedDate ?? post.pubDate)?.toISOString()}
+	author={post.author}
+	tags={post.tags}
+	showNavLinks
+	ctaHref={downloadHref}
+	ctaLabel={`${t("nav.download")} →`}
+>
+	<main class="article-page">
+		<a href={blogHref} class="back-top">{t("blog.backToBlog")}</a>
+
+		<article>
+			<header class="article-header">
+				<div class="article-meta">
+					{post.pubDate && (
+						<time datetime={post.pubDate.toISOString()}>{formatBlogDate(post.pubDate)}</time>
+					)}
+					{showUpdated && post.updatedDate && (
+						<span class="meta-item">
+							{t("blog.updated")}{" "}
+							<time datetime={post.updatedDate.toISOString()}>
+								{formatBlogDate(post.updatedDate)}
+							</time>
+						</span>
+					)}
+					<span class="meta-item">{post.readingTimeMinutes} {t("blog.minRead")}</span>
+					{post.author && <span class="meta-item">{post.author}</span>}
+				</div>
+
+				<h1>{post.title}</h1>
+
+				{post.description && <p class="article-lead">{post.description}</p>}
+
+				{post.tags.length > 0 && (
+					<ul class="article-tags" aria-label="Tags">
+						{post.tags.map((tag) => (
+							<li>{tag}</li>
+						))}
+					</ul>
+				)}
+
+				{post.image && (
+					<figure class="article-cover">
+						<img src={post.image} alt={post.imageAlt ?? post.title} loading="eager" decoding="async" />
+					</figure>
+				)}
+			</header>
+
+			<div class="prose">
+				<Content />
+			</div>
+		</article>
+
+		<aside class="article-cta" aria-label={t("blog.cta.label")}>
+			<div class="cta-copy">
+				<span class="cta-label">{t("blog.cta.label")}</span>
+				<p>{t("blog.cta.text")}</p>
+			</div>
+			<a href={downloadHref} class="cta-button" data-umami-event="blog_download_click">
+				{t("blog.cta.download")} <span aria-hidden="true">→</span>
+			</a>
+		</aside>
+
+		{(prevPost || nextPost) && (
+			<nav class="article-pager" aria-label="More articles">
+				{prevPost ? (
+					<a href={prevPost.url} class="pager-link pager-prev">
+						<span class="pager-label">← {t("blog.prevPost")}</span>
+						<span class="pager-title">{prevPost.title}</span>
+					</a>
+				) : (
+					<span />
+				)}
+				{nextPost && (
+					<a href={nextPost.url} class="pager-link pager-next">
+						<span class="pager-label">{t("blog.nextPost")} →</span>
+						<span class="pager-title">{nextPost.title}</span>
+					</a>
+				)}
+			</nav>
+		)}
+
+		<div class="article-footer">
+			<a href={blogHref} class="back-link">{t("blog.backToBlog")}</a>
+		</div>
+	</main>
+</BaseLayout>
+
+<style>
+	.article-page {
+		max-width: 780px;
+		margin: 0 auto;
+		padding: 112px 32px 96px;
+	}
+
+	.back-top {
+		display: inline-block;
+		margin-bottom: 32px;
+		font-size: 12px;
+		color: var(--text-3);
+		text-transform: uppercase;
+		letter-spacing: 0.1em;
+		transition: color 0.2s;
+	}
+
+	.back-top:hover {
+		color: #ff4d19;
+	}
+
+	.article-header {
+		margin-bottom: 44px;
+		padding-bottom: 32px;
+		border-bottom: 1px solid #222;
+	}
+
+	.article-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px 10px;
+		margin-bottom: 18px;
+		font-size: 12px;
+		color: var(--text-3);
+	}
+
+	.article-meta > * + *::before {
+		content: "/";
+		margin-right: 10px;
+		color: #444;
+	}
+
+	.article-header h1 {
+		font-size: clamp(26px, 4.2vw, 38px);
+		font-weight: 700;
+		line-height: 1.2;
+		letter-spacing: -0.035em;
+		color: #f2f2f2;
+		margin-bottom: 18px;
+	}
+
+	.article-lead {
+		font-size: 14.5px;
+		line-height: 1.8;
+		color: var(--text-2);
+	}
+
+	.article-tags {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 22px;
+		list-style: none;
+	}
+
+	.article-tags li {
+		padding: 3px 8px;
+		font-size: 11px;
+		color: #9a9a9a;
+		background: #141414;
+		border: 1px solid #262626;
+	}
+
+	.article-cover {
+		margin-top: 28px;
+	}
+
+	.article-cover img {
+		display: block;
+		width: 100%;
+		height: auto;
+		border: 1px solid #2a2a2a;
+	}
+
+	/* Markdown body */
+	.prose {
+		color: #c8c8c8;
+		font-size: 14px;
+		line-height: 1.85;
+	}
+
+	.prose :global(> :first-child) {
+		margin-top: 0;
+	}
+
+	.prose :global(h1),
+	.prose :global(h2),
+	.prose :global(h3),
+	.prose :global(h4) {
+		color: #f0f0f0;
+		font-weight: 600;
+		line-height: 1.35;
+		letter-spacing: -0.02em;
+		scroll-margin-top: 88px;
+	}
+
+	.prose :global(h1) {
+		margin: 44px 0 18px;
+		font-size: 24px;
+	}
+
+	.prose :global(h2) {
+		margin: 44px 0 16px;
+		padding-bottom: 10px;
+		border-bottom: 1px solid #1e1e1e;
+		font-size: 19px;
+	}
+
+	.prose :global(h3) {
+		margin: 32px 0 12px;
+		font-size: 16px;
+		color: #e6e6e6;
+	}
+
+	.prose :global(h4) {
+		margin: 24px 0 10px;
+		font-size: 14px;
+		text-transform: uppercase;
+		letter-spacing: 0.08em;
+		color: #b8b8b8;
+	}
+
+	.prose :global(p) {
+		margin: 0 0 20px;
+	}
+
+	.prose :global(a) {
+		color: #f0f0f0;
+		text-decoration: underline;
+		text-decoration-color: #4a4a4a;
+		text-underline-offset: 4px;
+		transition: color 0.2s, text-decoration-color 0.2s;
+	}
+
+	.prose :global(a:hover) {
+		color: #ff4d19;
+		text-decoration-color: #ff4d19;
+	}
+
+	.prose :global(strong) {
+		color: #f0f0f0;
+		font-weight: 600;
+	}
+
+	.prose :global(em) {
+		color: #dcdcdc;
+	}
+
+	.prose :global(ul),
+	.prose :global(ol) {
+		margin: 0 0 22px;
+		padding-left: 24px;
+	}
+
+	.prose :global(li) {
+		margin-bottom: 8px;
+	}
+
+	.prose :global(li > ul),
+	.prose :global(li > ol) {
+		margin: 8px 0 4px;
+	}
+
+	.prose :global(li::marker) {
+		color: #666;
+	}
+
+	.prose :global(blockquote) {
+		margin: 28px 0;
+		padding: 18px 22px;
+		border-left: 2px solid #ff3e00;
+		background: rgba(255, 62, 0, 0.04);
+		color: #b8b8b8;
+	}
+
+	.prose :global(blockquote p:last-child) {
+		margin-bottom: 0;
+	}
+
+	.prose :global(code) {
+		font-family: var(--font-mono);
+		font-size: 0.9em;
+		padding: 2px 6px;
+		background: #161616;
+		border: 1px solid #262626;
+		color: #ececec;
+	}
+
+	.prose :global(pre) {
+		margin: 28px 0;
+		padding: 18px 20px;
+		border: 1px solid #262626;
+		background: #0f0f0f !important;
+		overflow-x: auto;
+		line-height: 1.65;
+		font-size: 13px;
+	}
+
+	.prose :global(pre code) {
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font-size: inherit;
+		color: inherit;
+	}
+
+	.prose :global(.table-wrap) {
+		margin: 28px 0;
+		overflow-x: auto;
+		border: 1px solid #262626;
+		-webkit-overflow-scrolling: touch;
+	}
+
+	.prose :global(table) {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 13px;
+		line-height: 1.6;
+	}
+
+	.prose :global(th),
+	.prose :global(td) {
+		padding: 12px 14px;
+		text-align: left;
+		border-bottom: 1px solid #222;
+		vertical-align: top;
+	}
+
+	.prose :global(th) {
+		background: #131313;
+		color: #efefef;
+		font-weight: 600;
+		border-bottom-color: #2e2e2e;
+		white-space: nowrap;
+	}
+
+	.prose :global(tbody tr:last-child td) {
+		border-bottom: 0;
+	}
+
+	.prose :global(img) {
+		display: block;
+		max-width: 100%;
+		height: auto;
+		margin: 28px 0;
+		border: 1px solid #2a2a2a;
+	}
+
+	.prose :global(hr) {
+		border: 0;
+		border-top: 1px solid #222;
+		margin: 36px 0;
+	}
+
+	.prose :global(details) {
+		margin: 18px 0;
+		padding: 14px 18px;
+		border: 1px solid #262626;
+		background: #111;
+	}
+
+	.prose :global(summary) {
+		cursor: pointer;
+		color: #efefef;
+		font-weight: 600;
+	}
+
+	.prose :global(details > :not(summary):first-of-type) {
+		margin-top: 12px;
+	}
+
+	.prose :global(details > :last-child) {
+		margin-bottom: 0;
+	}
+
+	/* Bottom CTA */
+	.article-cta {
+		margin-top: 56px;
+		padding: 24px 28px;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 24px;
+		background: var(--surface);
+		border: 1px solid #262626;
+	}
+
+	.cta-label {
+		display: block;
+		margin-bottom: 6px;
+		font-size: 11px;
+		font-weight: 600;
+		letter-spacing: 0.14em;
+		text-transform: uppercase;
+		color: #8a8a8a;
+	}
+
+	.cta-copy p {
+		font-size: 13.5px;
+		line-height: 1.6;
+		color: #d4d4d4;
+	}
+
+	.cta-button {
+		flex-shrink: 0;
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		padding: 12px 18px;
+		font-size: 12px;
+		font-weight: 600;
+		color: #ff4d19;
+		border: 1px solid #ff4d19;
+		background: transparent;
+		white-space: nowrap;
+		transition: background 0.2s, color 0.2s;
+	}
+
+	.cta-button:hover {
+		background: #ff4d19;
+		color: #090909;
+	}
+
+	/* Previous / next */
+	.article-pager {
+		margin-top: 40px;
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 16px;
+	}
+
+	.pager-link {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 18px 20px;
+		border: 1px solid #222;
+		background: #0e0e0e;
+		transition: border-color 0.2s, background 0.2s;
+	}
+
+	.pager-link:hover {
+		border-color: #3a3a3a;
+		background: #131313;
+	}
+
+	.pager-next {
+		text-align: right;
+	}
+
+	.pager-label {
+		font-size: 11px;
+		text-transform: uppercase;
+		letter-spacing: 0.1em;
+		color: var(--text-3);
+	}
+
+	.pager-title {
+		font-size: 13px;
+		line-height: 1.5;
+		color: #e6e6e6;
+	}
+
+	.article-footer {
+		margin-top: 48px;
+		padding-top: 28px;
+		border-top: 1px solid #222;
+	}
+
+	.back-link {
+		font-size: 12px;
+		color: #ff4d19;
+		text-transform: uppercase;
+		letter-spacing: 0.1em;
+		transition: color 0.2s;
+	}
+
+	.back-link:hover {
+		color: #fff;
+	}
+
+	@media (max-width: 768px) {
+		.article-page {
+			padding: 96px 24px 64px;
+		}
+
+		.article-cta {
+			flex-direction: column;
+			align-items: flex-start;
+		}
+	}
+
+	@media (max-width: 540px) {
+		.article-page {
+			padding: 92px 20px 56px;
+		}
+
+		.article-pager {
+			grid-template-columns: 1fr;
+		}
+
+		.pager-next {
+			text-align: left;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.back-top,
+		.back-link,
+		.cta-button,
+		.pager-link {
+			transition: none;
+		}
+	}
+</style>

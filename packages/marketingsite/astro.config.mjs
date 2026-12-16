@@ -1,6 +1,7 @@
 import sitemap from "@astrojs/sitemap";
 import wgslVitePlugin from "@vgpu/wgsl/loader-vite";
 import { defineConfig } from "astro/config";
+import { rehypeWrapTables, remarkStripLeadingH1 } from "./src/lib/markdown-plugins.mjs";
 
 const baseWgslPlugin = wgslVitePlugin({ minify: true });
 
@@ -19,6 +20,13 @@ const vgpuWgslPlugin = {
 export default defineConfig({
 	site: "https://voxfusion.io",
 	output: "static",
+	markdown: {
+		shikiConfig: {
+			theme: "github-dark-default",
+		},
+		remarkPlugins: [remarkStripLeadingH1],
+		rehypePlugins: [rehypeWrapTables],
+	},
 	vite: {
 		plugins: [vgpuWgslPlugin],
 	},

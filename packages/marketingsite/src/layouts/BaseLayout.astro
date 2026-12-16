@@ -24,8 +24,15 @@ interface Props {
 	title: string;
 	description: string;
 	lang?: keyof typeof languages;
+	type?: "website" | "article";
 	noindex?: boolean;
 	schema?: Record<string, unknown>;
+	image?: string;
+	imageAlt?: string;
+	publishedTime?: string;
+	modifiedTime?: string;
+	author?: string;
+	tags?: string[];
 	showNavLinks?: boolean;
 	ctaHref?: string;
 	ctaLabel?: string;
@@ -38,8 +45,15 @@ const {
 	title,
 	description,
 	lang = defaultLang,
+	type = "website",
 	noindex = false,
 	schema,
+	image,
+	imageAlt,
+	publishedTime,
+	modifiedTime,
+	author,
+	tags,
 	showNavLinks = false,
 	ctaHref,
 	ctaLabel,
@@ -55,7 +69,20 @@ const home = getLocalizedPath("/", lang);
 <html lang={lang}>
 <head>
 	<meta charset="UTF-8" />
-	<Seo title={title} description={description} lang={lang} noindex={noindex} schema={schema} />
+	<Seo
+		title={title}
+		description={description}
+		lang={lang}
+		type={type}
+		noindex={noindex}
+		schema={schema}
+		image={image}
+		imageAlt={imageAlt}
+		publishedTime={publishedTime}
+		modifiedTime={modifiedTime}
+		author={author}
+		tags={tags}
+	/>
 	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 	<meta name="theme-color" content="#0a0a0a" />
 	<link rel="icon" type="image/svg+xml" href="/favicon.svg" />

@@ -1,3 +1,4 @@
+import { blog } from "./ru/blog";
 import { common } from "./ru/common";
 import { downloads } from "./ru/downloads";
 import { faq } from "./ru/faq";
@@ -20,6 +21,7 @@ export const translations = {
 		...features,
 		...faq,
 		...downloads,
+		...blog,
 		...privacy,
 		...terms,
 		...security,
