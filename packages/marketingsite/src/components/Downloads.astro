@@ -1,4 +1,5 @@
 ---
+import { builds } from "../data/builds";
 import { defaultLang, type languages, useTranslations } from "../i18n/utils";
 
 interface Props {
@@ -8,54 +9,7 @@ interface Props {
 const { lang = defaultLang } = Astro.props;
 const t = useTranslations(lang);
 
-const baseUrl = "https://github.com/voxfusion/voxfusion/releases/latest/download";
-
-const builds = [
-	{
-		id: "macos-arm64",
-		os: "macos",
-		title: t("downloads.macos.latest"),
-		spec: t("downloads.macos.latest.description"),
-		href: `${baseUrl}/VoxFusion-latest.dmg`,
-		ariaLabel: "Download VoxFusion for macOS Apple Silicon, DMG",
-		event: "download_dmg",
-		variant: "apple_silicon",
-		primary: true,
-	},
-	{
-		id: "macos-x64",
-		os: "macos",
-		title: t("downloads.macos.intel"),
-		spec: t("downloads.macos.intel.description"),
-		href: `${baseUrl}/VoxFusion-latest-intel.dmg`,
-		ariaLabel: "Download VoxFusion for macOS Intel, DMG",
-		event: "download_dmg",
-		variant: "intel",
-		primary: false,
-	},
-	{
-		id: "windows-installer",
-		os: "windows",
-		title: t("downloads.windows.installer"),
-		spec: t("downloads.windows.installer.description"),
-		href: `${baseUrl}/VoxFusion-latest-windows-x64-setup.exe`,
-		ariaLabel: "Download VoxFusion installer for Windows x64, EXE",
-		event: "download_exe",
-		variant: "windows_x64_installer",
-		primary: false,
-	},
-	{
-		id: "windows-portable",
-		os: "windows",
-		title: t("downloads.windows.portable"),
-		spec: t("downloads.windows.portable.description"),
-		href: `${baseUrl}/VoxFusion-latest-windows-x64.zip`,
-		ariaLabel: "Download VoxFusion portable archive for Windows x64, ZIP",
-		event: "download_zip",
-		variant: "windows_x64_portable",
-		primary: false,
-	},
-] as const;
+const list = builds(t).map((build, index) => ({ ...build, primary: index === 0 }));
 ---
 
 <main class="downloads">
@@ -63,7 +17,7 @@ const builds = [
 		<h1 class="downloads-title">{t("downloads.title")}</h1>
 
 		<div class="download-list" data-download-list>
-			{builds.map((build) => (
+			{list.map((build) => (
 				<a
 					href={build.href}
 					class="download-row"
