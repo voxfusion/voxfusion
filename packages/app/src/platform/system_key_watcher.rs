@@ -644,6 +644,11 @@ mod windows_impl {
                     Ok(hook) => hook,
                     Err(err) => {
                         log::error!(target: "hotkey", "system_key_watcher_hook_failed error={err}");
+                        crate::analytics::capture_error(
+                            "system_key_watcher_hook_failed",
+                            &err.to_string(),
+                            &[],
+                        );
                         WATCHER_RUNNING.store(false, Ordering::SeqCst);
                         return;
                     }
@@ -665,6 +670,11 @@ mod windows_impl {
 
         if let Err(err) = spawned {
             log::error!(target: "hotkey", "system_key_watcher_spawn_failed error={err}");
+            crate::analytics::capture_error(
+                "system_key_watcher_spawn_failed",
+                &err.to_string(),
+                &[],
+            );
             WATCHER_RUNNING.store(false, Ordering::SeqCst);
         }
     }

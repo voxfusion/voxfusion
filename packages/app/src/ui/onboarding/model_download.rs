@@ -443,6 +443,14 @@ impl ModelDownloadStep {
         self.downloading = false;
         self.verifying = false;
         if !self.cancel_requested && !message.contains(DOWNLOAD_CANCELLED_ERROR) {
+            analytics::capture_error(
+                "model_download_failed",
+                &message,
+                &[
+                    ("model", model_id.into()),
+                    ("source", "onboarding".into()),
+                ],
+            );
             self.error = Some(message.into());
         }
         self.cancel_requested = false;

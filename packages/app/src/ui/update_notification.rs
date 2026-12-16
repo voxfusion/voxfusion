@@ -195,6 +195,11 @@ impl UpdateNotification {
                         "download_or_install_failed version={} error={error}",
                         update.version
                     );
+                    analytics::capture_error(
+                        "updater_install_failed",
+                        &error,
+                        &[("target_version", update.version.clone().into())],
+                    );
                     this.update(cx, |this, cx| {
                         this.downloading = false;
                         cx.notify();

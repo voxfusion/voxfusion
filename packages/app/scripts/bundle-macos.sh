@@ -76,6 +76,10 @@ fi
 
 if [ "$PROFILE" = "release" ]; then
   BUILD_FLAGS+=(--release)
+  # Pack DWARF line tables into a companion .dSYM bundle outside the stripped
+  # binary so release builds can upload macOS debug symbols to PostHog without
+  # affecting Linux builds (which lack dwp).
+  export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
 fi
 
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
@@ -99,6 +103,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BUILD_DIR/$PROFILE/voxfusion-app" "$APP/Contents/MacOS/voxfusion-app"
 chmod 755 "$APP/Contents/MacOS/voxfusion-app"
+if [ "$PROFILE" = "release" ] && [ -d "$BUILD_DIR/$PROFILE/voxfusion-app.dSYM" ]; then
+  rm -rf "$OUT_DIR/voxfusion-app.dSYM"
+  cp -RL "$BUILD_DIR/$PROFILE/voxfusion-app.dSYM" "$OUT_DIR/voxfusion-app.dSYM"
+fi
 cp macos/icon.icns "$APP/Contents/Resources/icon.icns"
 
 sed "s/__VERSION__/$VERSION/g" macos/Info.plist > "$APP/Contents/Info.plist"

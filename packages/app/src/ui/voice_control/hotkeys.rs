@@ -433,6 +433,11 @@ impl Hotkeys {
                     target: "voice",
                     "hotkey_registration_failed role={role:?} hotkey={hotkey} error={error}"
                 );
+                crate::analytics::capture_error(
+                    "hotkey_registration_failed",
+                    &error,
+                    &[("role", format!("{role:?}").into())],
+                );
                 // Keep already-registered shortcuts intact so a conflict on an
                 // optional shortcut (Hold or Command) never breaks Hands-Free.
                 continue;

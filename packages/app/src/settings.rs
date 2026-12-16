@@ -347,11 +347,17 @@ impl SettingsStore {
                 }
                 Err(error) => {
                     log::error!(target: "settings", "save_failed error={error}");
+                    crate::analytics::capture_error("settings_save_failed", &error.to_string(), &[]);
                     false
                 }
             },
             Err(error) => {
                 log::error!(target: "settings", "serialize_failed error={error}");
+                crate::analytics::capture_error(
+                    "settings_serialize_failed",
+                    &error.to_string(),
+                    &[],
+                );
                 false
             }
         }

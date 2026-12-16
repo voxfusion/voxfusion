@@ -74,11 +74,14 @@ pub fn run() {
         let settings_file = paths::settings_file();
         let first_launch = matches!(settings_file.try_exists(), Ok(false));
         SettingsStore::init(Some(settings_file), None, cx);
+        analytics::init(cx);
 
         let backend = match NativeBackend::new(sender.clone()) {
             Ok(backend) => backend,
             Err(error) => {
                 log::error!(target: "runtime", "backend_failed error={error}");
+                analytics::capture_error("backend_failed", &error, &[]);
+                analytics::shutdown();
                 cx.quit();
                 return;
             }
@@ -86,7 +89,6 @@ pub fn run() {
         backend::init(backend, Arc::new(AppUpdater::new()), cx);
         backend::sync_cleanup_enabled(cx, SettingsStore::get(cx).text_cleanup_enabled);
 
-        analytics::init(cx);
         analytics::capture(cx, "app_opened", &[("first_launch", first_launch.into())]);
 
         ui::voice_control::init(cx);
@@ -100,13 +102,21 @@ pub fn run() {
 
         show_main_window(None, cx);
 
-        cx.on_app_quit(|_| async {
-            log::warn!(target: "runtime", "exit");
-            native::evict_engine_worker("app_quit");
-            native::shutdown_cleanup_worker();
-            native::shutdown_command_clis();
-            native::restore_media_on_exit();
-            single_instance::release();
+        cx.on_app_quit(|cx| {
+            let background = cx.background_executor().clone();
+            async move {
+                log::warn!(target: "runtime", "exit");
+                native::evict_engine_worker("app_quit");
+                native::shutdown_cleanup_worker();
+                native::shutdown_command_clis();
+                native::restore_media_on_exit();
+                single_instance::release();
+                background
+                    .spawn(async {
+                        analytics::shutdown();
+                    })
+                    .await;
+            }
         })
         .detach();
 
@@ -168,7 +178,10 @@ pub fn show_main_window(path: Option<&str>, cx: &mut App) {
 
         match open_main_window(route, options, cx) {
             Ok((window, view)) => cx.set_global(MainWindow { window, view }),
-            Err(error) => log::error!(target: "runtime", "main_window_failed error={error}"),
+            Err(error) => {
+                log::error!(target: "runtime", "main_window_failed error={error}");
+                analytics::capture_error("main_window_failed", &error.to_string(), &[]);
+            }
         }
     }
 
@@ -263,6 +276,7 @@ mod menu_bar_item {
             Ok(tray) => tray,
             Err(error) => {
                 log::error!(target: "runtime", "tray_failed error={error}");
+                analytics::capture_error("tray_failed", &error.to_string(), &[]);
                 return;
             }
         };
