@@ -9,7 +9,7 @@ export const faq = {
 		"VoxFusion transcribes locally with Whisper, Parakeet, or Qwen3-ASR and keeps a searchable history you can turn off at any time. It applies your custom dictionary to names and terms, supports styles with Whisper or optional on-device text cleanup, and includes Command Mode for voice edits through your local AI CLI.",
 	"faq.item3.question": "Does VoxFusion work in any app?",
 	"faq.item3.answer":
-		"If you can type in an app, you can dictate into it with no plugins. On macOS, VoxFusion pastes at the cursor and restores your previous clipboard; on Windows, it types Unicode characters directly.",
+		"If you can type in an app, you can dictate into it without plugins. VoxFusion types your words directly at the cursor. On macOS, it uses paste for multiline text in supported terminals and when needed to preserve line breaks or tabs.",
 	"faq.item4.question": "Does VoxFusion work without an internet connection?",
 	"faq.item4.answer":
 		"After you download a model once, dictation works completely offline. Whisper models range from about 148 MB to 1.5 GB. On macOS, Parakeet models are about 541 MB to 745 MB, and Qwen3-ASR models are about 631 MB to 1.49 GB. Optional Command Mode calls whichever local AI CLI you choose, which connects to its own provider.",

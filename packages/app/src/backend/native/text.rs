@@ -1,13 +1,11 @@
 //! Inserts transcribed text into the focused application and captures
 //! Command Mode target identity and selected text safely.
 //!
-//! On macOS, uses `NSPasteboard` + synthesized `Cmd+V` from a private event
-//! source: O(1) latency (~5–18 ms even for 500 words), no main-thread typing
-//! freeze, no `\u{200B}` newline workaround, and safe bracketed paste in
-//! terminals (so dictated newlines never execute commands). The user's previous
-//! clipboard is restored asynchronously after a reader requests the text,
-//! guarded by `changeCount` and a monotonic paste generation so newer copies or
-//! rapid back-to-back dictations are never clobbered.
+//! On macOS, Enigo types ordinary dictation without touching the clipboard.
+//! Terminal line breaks, text Enigo cannot type literally, and verified
+//! Command Mode edits use `Cmd+V`.
+//! Clipboard restoration checks both paste generation and pasteboard ownership
+//! so it leaves newer copies alone.
 
 #[cfg(not(target_os = "windows"))]
 use enigo::{Enigo, Keyboard, Settings};
@@ -31,9 +29,8 @@ fn fnv1a_hash_str(input: &str) -> u64 {
     h
 }
 
-/// Known terminal emulators where pasting multiline text could execute
-/// unintended shell commands. Single-line output is allowed; multiline output
-/// falls back to the overlay `[COPY]` button.
+/// Command Mode offers `[COPY]` for multiline output in these terminals.
+/// macOS dictation uses paste so the shell can handle bracketed input.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn is_known_terminal(app_id: &str) -> bool {
     let lower = app_id.to_ascii_lowercase();
@@ -133,30 +130,38 @@ pub fn type_text(text: &str) -> Result<(), String> {
     }
 
     #[cfg(target_os = "macos")]
-    {
-        if !super::permissions::check_accessibility() {
-            return Err("Accessibility permission is required to insert text.".to_string());
-        }
-        if macos::is_secure_event_input_enabled() {
-            log::warn!(target: "voice", "text_insert_blocked reason=secure_event_input");
-            return Err("Cannot insert text while Secure Keyboard Entry is active.".to_string());
-        }
-        match macos::paste_text(text) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                log::warn!(target: "voice", "fast_paste_fallback error={err}");
-            }
-        }
+    if !super::permissions::check_accessibility() {
+        return Err("Accessibility permission is required to insert text.".to_string());
     }
 
-    type_via_enigo(text)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn type_via_enigo(text: &str) -> Result<(), String> {
     // On the main thread: enigo's macOS backend looks keys up through Text
     // Input Sources, which abort the process on any other thread.
     main_thread::run(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if macos::is_secure_event_input_enabled() {
+                log::warn!(target: "voice", "text_insert_blocked reason=secure_event_input");
+                return Err("Cannot insert text while Secure Keyboard Entry is active.".to_string());
+            }
+            if text.contains(['\n', '\r', '\t']) {
+                // Enigo 0.2.1 sends 20 characters per macOS event. At the
+                // start of a chunk it prefixes line breaks with U+200B and
+                // sends Tab as a keypress, which can move focus.
+                let needs_literal_paste = text
+                    .chars()
+                    .step_by(20)
+                    .any(|ch| matches!(ch, '\n' | '\r' | '\t'));
+                // Never retry a failed terminal paste as keystrokes that
+                // could submit a command. Treat unknown targets conservatively.
+                if needs_literal_paste
+                    || super::apps::get_frontmost_app_fast()
+                        .is_none_or(|app| is_known_terminal(&app.bundle_id))
+                {
+                    return macos::paste_text(text);
+                }
+            }
+        }
+
         let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
         enigo.text(text).map_err(|e| e.to_string())?;
         Ok(())
@@ -4188,8 +4193,8 @@ mod macos {
     /// Snapshots existing pasteboard items unless lazy/file promises, unreadable
     /// formats, or very large payloads are present. A truly empty clipboard
     /// returns `Some(SavedClipboard { items: vec![] })`; `None` means the
-    /// clipboard could not be completely captured, so the caller must fall back
-    /// to typing without modifying the pasteboard.
+    /// clipboard could not be completely captured, so the caller must abort
+    /// the paste without modifying the pasteboard.
     fn snapshot_pasteboard(pb: &NSPasteboard) -> Option<SavedClipboard> {
         let items = match pb.pasteboardItems() {
             Some(items) => items,
