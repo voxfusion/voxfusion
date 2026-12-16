@@ -1,311 +1,65 @@
 ---
-import CommandMode from "../components/CommandMode.astro";
-import Faq from "../components/Faq.astro";
-import FeatureGrid from "../components/FeatureGrid.astro";
-import { faqItems } from "../data/faq";
-import { defaultLang, getLocalizedPath, useTranslations } from "../i18n/utils";
-import BaseLayout from "../layouts/BaseLayout.astro";
-import { faqPageSchema, schemaGraph, softwareApplicationSchema } from "../seo";
-
-const lang = defaultLang;
-const t = useTranslations(lang);
-const title = t("meta.title");
-const description = t("meta.description");
-const schema = schemaGraph(softwareApplicationSchema(description), faqPageSchema(faqItems(t)));
-const downloadHref = getLocalizedPath("/download/", lang);
-const githubHref = "https://github.com/voxfusion/voxfusion";
+import Demo from "../components/landing/Demo.astro";
+import Download from "../components/landing/Download.astro";
+import Swallow from "../components/landing/Swallow.astro";
+import { defaultLang, useTranslations } from "../i18n/utils";
+import Landing from "../layouts/Landing.astro";
+const t = useTranslations(defaultLang);
 ---
-
-<BaseLayout
-	title={title}
-	description={description}
-	lang={lang}
-	schema={schema}
-	showNavLinks
-	overlayNav
-	ctaHref={downloadHref}
-	ctaLabel={`${t("nav.download")} →`}
->
-	<main id="main-content">
-		<header class="hero">
-			<canvas class="hero-bg" data-hero-bg aria-hidden="true"></canvas>
-
-			<div class="hero-content">
-				<h1 class="hero-title">
-					<span class="title-main">{t("hero.title.line1")} {t("hero.title.line2")}</span>
-					<span class="title-accent">{t("hero.title.line3")}</span>
-				</h1>
-				<div class="hero-actions">
-					<a href={downloadHref} class="btn-primary" data-umami-event="hero_download_click">
-						<span class="btn-icon" aria-hidden="true">↓</span>
-						<span>{t("hero.cta.download")}</span>
-					</a>
-					<a href={githubHref} target="_blank" rel="noopener noreferrer" class="text-link" data-umami-event="hero_github_click">
-						{t("hero.cta.github")} <span aria-hidden="true">→</span>
-					</a>
-				</div>
-			</div>
-
-			<a href="#features" class="hero-scroll" aria-label="Scroll to features">
-				<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-					<polyline points="6 9 12 15 18 9"></polyline>
+<Landing>
+	<div class="paper-cover">
+		<div class="wrap">
+			<div class="birds" aria-hidden="true">
+				<svg class="trails" viewBox="0 0 1280 660" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 7">
+					<path d="M-200 334C-12 304 120 550 26 543C-62 536 2 415 154 416M1140 200C1370 106 1364 328 1273 286C1184 244 1392 52 1500 158" />
 				</svg>
-			</a>
-		</header>
-
-		<section id="features" class="section">
-			<FeatureGrid lang={lang} />
-		</section>
-
-		<section id="command" class="section">
-			<CommandMode lang={lang} />
-		</section>
-
-		<section id="faq" class="section">
-			<Faq lang={lang} />
-		</section>
-	</main>
-</BaseLayout>
-
-<script>
-	import "../scripts/hero-bg";
-</script>
-
+				<div class="left"><Swallow id="wing-left" /></div>
+				<div class="right"><Swallow id="wing-right" /></div>
+			</div>
+			<h1>{t("hero.heading")} <em>{t("hero.emphasis")}
+				<svg viewBox="0 0 510 35" preserveAspectRatio="none" aria-hidden="true">
+					<path fill="currentColor" d="M0 29Q137-2 340 2Q500 3 509 21Q486 12 426 15Q479 17 493 25Q365 9 169 18Q87 23 0 29Z" />
+				</svg>
+			</em></h1>
+			<p>{t("hero.copy")}</p>
+			<div class="actions"><Download /><Demo /></div>
+			<div class="imprint">
+				<span>{t("hero.note")}</span>
+				<span aria-hidden="true">✳</span>
+				<span>{t("hero.platforms")}</span>
+			</div>
+		</div>
+	</div>
+</Landing>
 <style>
-	.hero {
-		position: relative;
-		isolation: isolate;
-		width: 100%;
-		height: 100vh;
-		height: 100dvh;
-		min-height: 540px;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		overflow: hidden;
-		padding: 96px 40px;
-		background: #0a0a0a;
+	.paper-cover { padding-top: 104px; overflow: hidden; }
+	.wrap { position: relative; border-block: 1px solid var(--rule); padding-top: clamp(62px, 6vw, 106px); text-align: center; }
+	.birds { position: absolute; inset: 46% 0 auto; aspect-ratio: 1280 / 660; color: var(--spot); pointer-events: none; transform: translateY(-50%); }
+	.trails { width: 100%; overflow: visible; }
+	.left, .right { position: absolute; }
+	.left { top: 33%; left: 2%; width: 24%; transform: rotate(-12deg); }
+	.right { top: 12%; right: 0; width: 20%; transform: scaleX(-1) rotate(15deg); }
+	h1 { font: 400 clamp(88px, 11.4vw, 172px)/.92 var(--serif); letter-spacing: -.038em; word-spacing: .04em; }
+	em { position: relative; display: block; width: fit-content; margin-inline: auto; color: var(--spot); letter-spacing: -.02em; }
+	em svg { width: 100%; position: absolute; top: 101%; left: 2%; height: .19em; }
+	p { width: min(555px, 64%); margin: 58px auto 30px; font-size: clamp(18px, 1.48vw, 22px); }
+	.actions { position: relative; display: flex; align-items: center; gap: 35px; justify-content: center; }
+	.imprint { display: flex; align-items: center; justify-content: space-between; margin-top: max(107px, 9svh); padding-block: 21px; border-top: 1px solid var(--rule); font: 500 12px var(--font-mono); letter-spacing: .025em; text-transform: uppercase; }
+	.imprint span:nth-child(2) { position: absolute; left: 50%; transform: translateX(-50%); font-size: 32px; color: var(--spot); }
+	@media(max-width: 800px) {
+		.paper-cover { padding-top: 78px; }
+		.wrap { padding-top: 135px; }
+		.birds { top: 0; transform: none; height: 300px; aspect-ratio: auto; }
+		.right { width: clamp(98px, 26vw, 145px); right: 4%; top: 6%; }
+		.left { width: clamp(84px, 22vw, 132px); left: 2%; top: 13%; }
+		.trails { display: none; }
+		h1 { font-size: clamp(70px, 20vw, 117px); }
+		p { width: min(95%, 430px); margin-top: 44px; }
+		.imprint { font-size: 10px; }
+		.actions { gap: 16px; }
 	}
-
-	.hero-bg {
-		position: absolute;
-		inset: 0;
-		width: 100%;
-		height: 100%;
-		z-index: -1;
-		display: block;
-		pointer-events: none;
-		opacity: 0;
-		transition: opacity 0.65s var(--ease-out);
-	}
-
-	.hero-bg[data-ready="true"] {
-		opacity: 1;
-	}
-
-	.hero-content {
-		position: relative;
-		z-index: 1;
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		text-align: center;
-		max-width: 960px;
-		isolation: isolate;
-	}
-
-	.hero-content::before {
-		content: "";
-		position: absolute;
-		top: 50%;
-		left: 50%;
-		width: min(92vw, 760px);
-		height: clamp(240px, 38vh, 360px);
-		transform: translate(-50%, -50%);
-		background: radial-gradient(
-			ellipse at center,
-			rgba(10, 10, 10, 0.72) 0%,
-			rgba(10, 10, 10, 0.44) 42%,
-			rgba(10, 10, 10, 0.14) 70%,
-			transparent 100%
-		);
-		filter: blur(18px);
-		pointer-events: none;
-		z-index: -1;
-	}
-
-	.hero-title {
-		margin-bottom: 44px;
-		font-size: clamp(40px, 5.8vw, 78px);
-		font-weight: 600;
-		line-height: 1.06;
-		letter-spacing: -0.055em;
-		color: #f0f0f0;
-		text-shadow: 0 2px 24px rgba(0, 0, 0, 0.55);
-	}
-
-	.hero-title span {
-		display: block;
-	}
-
-	.title-accent {
-		color: #ff4d19;
-	}
-
-	.hero-actions {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: 28px;
-		flex-wrap: wrap;
-	}
-
-	/* Outlined at rest, filled on hover: one solid orange block above the fold reads as "dark page, neon button". */
-	.btn-primary {
-		display: inline-flex;
-		justify-content: center;
-		align-items: center;
-		gap: 12px;
-		padding: 17px 26px;
-		font-size: 13px;
-		font-weight: 600;
-		background: rgba(10, 10, 10, 0.76);
-		backdrop-filter: blur(10px);
-		-webkit-backdrop-filter: blur(10px);
-		border: 1px solid #ff4d19;
-		color: #ff4d19;
-		box-shadow: 4px 4px 0 #7a2409;
-		transition: background 0.2s, color 0.2s, transform 0.12s, box-shadow 0.12s;
-	}
-
-	.btn-primary:hover {
-		background: #ff4d19;
-		color: #090909;
-	}
-
-	.btn-primary:active {
-		transform: translate(3px, 3px);
-		box-shadow: 1px 1px 0 #7a2409;
-	}
-
-	.btn-icon {
-		font-size: 18px;
-	}
-
-	.text-link {
-		padding-bottom: 3px;
-		border-bottom: 1px solid rgba(255, 255, 255, 0.24);
-		color: #d8d8d8;
-		font-size: 13px;
-		transition: color 0.2s, border-color 0.2s;
-	}
-
-	.text-link:hover {
-		color: #fff;
-		border-color: #ff6b3d;
-	}
-
-	.hero-scroll {
-		position: absolute;
-		bottom: 22px;
-		left: 50%;
-		transform: translateX(-50%);
-		z-index: 1;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 36px;
-		height: 36px;
-		color: rgba(230, 230, 230, 0.42);
-		transition: color 0.2s;
-	}
-
-	.hero-scroll:hover {
-		color: rgba(255, 255, 255, 0.85);
-	}
-
-	.hero-scroll svg {
-		animation: heroScrollDrift 2.2s ease-in-out infinite;
-	}
-
-	@keyframes heroScrollDrift {
-		0%, 100% {
-			transform: translateY(0);
-			opacity: 0.7;
-		}
-		50% {
-			transform: translateY(5px);
-			opacity: 1;
-		}
-	}
-
-	.section {
-		max-width: 1280px;
-		margin: 0 auto;
-		padding-inline: 40px;
-		padding-top: 96px;
-	}
-
-	#command {
-		padding-top: 136px;
-	}
-
-	#faq {
-		padding-top: 144px;
-		padding-bottom: 168px;
-	}
-
-	@media (max-width: 1050px) {
-		.hero, .section {
-			padding-inline: 28px;
-		}
-	}
-
-	@media (max-width: 800px) {
-		.section {
-			padding-top: 72px;
-		}
-		#command {
-			padding-top: 96px;
-		}
-		#faq {
-			padding-top: 104px;
-			padding-bottom: 104px;
-		}
-	}
-
-	@media (max-width: 540px) {
-		.hero, .section {
-			padding-inline: 20px;
-		}
-		.hero {
-			padding-block: 84px;
-		}
-		.hero-title {
-			margin-bottom: 32px;
-			font-size: clamp(34px, 10.5vw, 48px);
-		}
-		.hero-actions {
-			gap: 20px;
-		}
-		.section {
-			padding-top: 64px;
-		}
-		#command {
-			padding-top: 84px;
-		}
-		#faq {
-			padding-top: 88px;
-			padding-bottom: 88px;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.hero-bg, .btn-primary, .text-link, .hero-scroll {
-			transition: none;
-		}
-		.hero-scroll svg {
-			animation: none;
-		}
+	@media(max-width: 580px) {
+		.imprint { flex-direction: column-reverse; gap: 6px; font-size: 11px; }
+		.imprint span:nth-child(2) { display: none; }
 	}
 </style>
