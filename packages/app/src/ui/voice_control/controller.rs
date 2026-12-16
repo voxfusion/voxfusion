@@ -860,6 +860,11 @@ impl VoiceController {
                     target: "voice",
                     "start_recording_failed error={error} has_selected_microphone={has_selected_microphone}"
                 );
+                analytics::capture_error(
+                    "start_recording_failed",
+                    &error,
+                    &[("has_selected_microphone", has_selected_microphone.into())],
+                );
                 return Self::show_error(&this, cx, RECORDING_FAILED, RECORDING_ERROR_HIDE, None, None, None)
                     .await;
             }
@@ -1226,6 +1231,7 @@ impl VoiceController {
                             .shutting_down
                     {
                         log::error!(target: "voice", "stop_recording_failed error={error}");
+                        analytics::capture_error("stop_recording_failed", &error, &[]);
                         Self::show_error(
                             &this,
                             cx,
@@ -1423,6 +1429,8 @@ impl VoiceController {
                 return;
             }
         }
+
+        analytics::capture_error("recording_error_event", message, &[]);
 
         self.active_recording_id = None;
         self.set_recording(None, cx);
@@ -1741,6 +1749,11 @@ impl VoiceController {
                     return Ok(());
                 }
                 log::error!(target: "voice", "transcription_failed error={error}");
+                analytics::capture_error(
+                    "transcription_failed",
+                    &error,
+                    &[("is_command", is_command.into())],
+                );
                 let unsupported_cpu = error == crate::backend::native::UNSUPPORTED_CPU_ERROR;
                 let (save_history, screen_context_enabled) = cx.update(|cx| {
                     let s = SettingsStore::get(cx);
@@ -2078,6 +2091,8 @@ impl VoiceController {
                         // The permission was revoked after onboarding. The main
                         // window opens the settings for it.
                         cx.update(|cx| events::emit(cx, AppEvent::AccessibilityPermissionNeeded));
+                    } else {
+                        analytics::capture_error("type_text_failed", &error, &[]);
                     }
 
                     Self::show_error(this, cx, TYPING_FAILED, RECORDING_ERROR_HIDE, None, None, None)
@@ -2164,6 +2179,7 @@ impl VoiceController {
                 Ok(_) => {}
                 Err(error) => {
                     log::error!(target: "voice", "save_transcription_failed error={error}");
+                    analytics::capture_error("save_transcription_failed", &error, &[]);
                 }
             }
         } else if retain_recording {

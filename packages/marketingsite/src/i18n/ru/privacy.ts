@@ -2,7 +2,7 @@ export const privacy = {
 	"privacy.title": "Privacy Policy",
 	"privacy.meta.description":
 		"Read the VoxFusion Privacy Policy. Speech recognition runs on your device, and we never collect, transmit, or store your audio or transcribed text—optional Command Mode sends text only to your local AI CLI.",
-	"privacy.lastUpdated": "Last updated: December 1, 2026",
+	"privacy.lastUpdated": "Last updated: December 16, 2026",
 	"privacy.intro":
 		"VoxFusion is a local-first application, and voice transcription runs on your Mac or Windows PC. We do not collect, transmit, or store your audio recordings or transcribed text on any server. If you invoke optional Command Mode, VoxFusion passes your locally transcribed instruction and relevant text context directly to the local AI CLI you choose on your device, which may transmit that text to its own provider under that provider’s terms. This Privacy Policy explains the limited data we process. This Policy follows Federal Law No. 152-FZ dated July 27, 2006 “On Personal Data” and other applicable laws of the Russian Federation.",
 	"privacy.section1.title": "1. General provisions",
@@ -22,11 +22,11 @@ export const privacy = {
 	"privacy.section2.p4": "2.4. We do not require an account, email, or any sign-up.",
 	"privacy.section3.title": "3. What we do process",
 	"privacy.section3.p1":
-		"3.1. Release builds send pseudonymous product-usage events (such as page views, feature usage, and app version) to PostHog in the European Union. These events contain metadata only, with no audio, no transcribed text, no dictated content, and no crash reports (errors are logged only on your device). Your audio recordings never leave your device, and your dictated text stays on your device unless you invoke Command Mode with an external AI CLI (see Section 6.2).",
+		"3.1. Release builds send pseudonymous product-usage events (such as page views, feature usage, and app version) and sanitized error and crash reports (exception kinds, redacted diagnostic messages, panic file and line locations, and stack traces without raw panic payload text or user directory paths) to PostHog in the European Union. These events contain diagnostic metadata only, with no audio, no transcribed text, and no dictated content. Your audio recordings never leave your device, and your dictated text stays on your device unless you invoke Command Mode with an external AI CLI (see Section 6.2).",
 	"privacy.section3.p2":
 		"3.2. To count unique installations, the app stores a random pseudonymous identifier (a “distinct_id”) in a local analytics_id file inside the app’s data folder on your device. The app does not derive this identifier from your name, email, or other identity data, and we never link it to you.",
 	"privacy.section3.p3":
-		"3.3. VoxFusion respects Do Not Track. Set the DO_NOT_TRACK=1 environment variable to disable app analytics and automatic background update checks; the website respects your browser’s Do Not Track setting.",
+		"3.3. VoxFusion respects Do Not Track. Set the DO_NOT_TRACK=1 environment variable to disable app analytics, error tracking, and automatic background update checks; the website respects your browser’s Do Not Track setting.",
 	"privacy.section3.p4":
 		"3.4. The voxfusion.io website uses Umami, a privacy-focused analytics service, to collect anonymous aggregate visit statistics.",
 	"privacy.section3.p5":
@@ -47,7 +47,7 @@ export const privacy = {
 	"privacy.section6.p2":
 		"6.2. Optional Command Mode: When you trigger Command Mode, speech recognition still runs locally on your device and your audio never leaves your device. VoxFusion passes your transcribed instruction, any selected text, the active application name and browser domain (when available), and—only if you explicitly enable Screen Context in Command settings (off by default, macOS only)—visible text from the active window directly to the local AI CLI you select in Command settings—or, if you have not chosen one yet, the first installed and signed-in CLI among Claude Code, Codex CLI, and Antigravity CLI. That CLI operates under your own account and may transmit that text to its respective AI provider under that provider’s privacy policy and terms; the Operator does not proxy, receive, or store Command Mode prompts or outputs. VoxFusion skips reading selected text and Screen Context in password fields, Secure Keyboard Entry, and known password managers.",
 	"privacy.section6.p3":
-		"6.3. PostHog (in the European Union) processes app analytics events, and Umami processes website visit statistics. Each provider acts as a processor on the Operator’s behalf under a data processing agreement. Neither provider ever receives your audio recordings, transcriptions, or Command Mode prompts and outputs.",
+		"6.3. PostHog (in the European Union) processes app analytics and error-tracking events, and Umami processes website visit statistics. Each provider acts as a processor on the Operator’s behalf under a data processing agreement. Neither provider ever receives your audio recordings, transcriptions, or Command Mode prompts and outputs.",
 	"privacy.section6.p4":
 		"6.4. We do not sell, exchange, or share personal data with third parties for marketing purposes.",
 	"privacy.section6.p5":
@@ -58,7 +58,7 @@ export const privacy = {
 	"privacy.section7.p2":
 		"7.2. Transcribed text and dictionary entries stay on your device until you delete them. When Save transcription history is enabled, Command Mode also saves generated outputs locally in your history (including when insertion falls back to Copy). The Operator holds no copy. If you use Command Mode, any text sent by your chosen local AI CLI to its provider is governed by that provider’s retention policy.",
 	"privacy.section7.p3":
-		"7.3. We keep analytics events for up to 12 months from the date of receipt.",
+		"7.3. We keep analytics and error-tracking events for up to 12 months from the date of receipt.",
 	"privacy.section8.title": "8. User rights",
 	"privacy.section8.p1":
 		"8.1. Because we do not store your audio or transcriptions, delete them directly on your device. Delete one entry on the Home screen to remove that transcription and its recording. To remove every transcription and recording, open Settings → Privacy → Clear History. Wait until any active dictation finishes before you clear history, because if history saving is enabled the app keeps the active recording and saves its transcription when it finishes. If you remove the app alone, local data stays on disk. To remove all local data, delete ~/Library/Application Support/io.voxfusion.app and ~/Library/Logs/io.voxfusion.app on macOS, or %LOCALAPPDATA%\\io.voxfusion.app on Windows.",

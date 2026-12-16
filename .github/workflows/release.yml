@@ -11,6 +11,7 @@ on:
 permissions:
   contents: write
   actions: write
+  id-token: write
 
 env:
   LEGACY_RELEASES_REPO: gregor-tokarev/voxfusion-releases
@@ -133,6 +134,29 @@ jobs:
             fi
           done
 
+      - name: Setup PostHog CLI (hog)
+        continue-on-error: true
+        uses: PostHog/setup-hog@v1
+
+      # Resolve the PostHog release ID so exceptions from builds without
+      # symbolication (or before symbol lookup) still link to this release.
+      - name: Resolve PostHog release
+        continue-on-error: true
+        env:
+          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
+        run: |
+          if [ -n "$POSTHOG_PERSONAL_API_KEY" ]; then
+            export HOG_PERSONAL_API_KEY="$POSTHOG_PERSONAL_API_KEY"
+          fi
+          RELEASE_ID=$(hog error-tracking release \
+            --release-name voxfusion \
+            --release-version "$VERSION" \
+            -o text)
+          if [ -n "$RELEASE_ID" ]; then
+            echo "POSTHOG_RELEASE_ID=$RELEASE_ID" >> "$GITHUB_ENV"
+            echo "Resolved PostHog release: $RELEASE_ID"
+          fi
+
       # Builds, signs and notarizes the app for each architecture, with the
       # matching engine build in Contents/Resources/bin, then packs the DMG
       # and the archive installed copies update from.
@@ -149,6 +173,7 @@ jobs:
           NOTARIZE: "1"
           # Only these builds send usage analytics (`src/analytics.rs`).
           VOXFUSION_RELEASE_BUILD: "1"
+          POSTHOG_RELEASE_ID: ${{ env.POSTHOG_RELEASE_ID }}
         run: |
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             bash scripts/bundle-macos.sh --target "$target" \
@@ -156,6 +181,61 @@ jobs:
               --llama-dir "$GITHUB_WORKSPACE/llama-staging/$target" \
               --dmg --updater
           done
+
+      - name: Verify and stage macOS debug symbols
+        run: |
+          mkdir -p release-dsyms
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            app_bin=$(find "packages/app/dist/$target" -maxdepth 1 -name "*.app" -type d | head -1)/Contents/MacOS/voxfusion-app
+            dsym="packages/app/dist/$target/voxfusion-app.dSYM"
+            if [ ! -d "$dsym" ]; then
+              echo "::error::Missing dSYM bundle at $dsym"
+              exit 1
+            fi
+            bin_uuid=$(dwarfdump --uuid "$app_bin" | awk 'NR==1 {print $2}')
+            dsym_uuid=$(dwarfdump --uuid "$dsym" | awk 'NR==1 {print $2}')
+            echo "$target binary UUID=$bin_uuid dSYM UUID=$dsym_uuid"
+            if [ -z "$bin_uuid" ] || [ "$bin_uuid" != "$dsym_uuid" ]; then
+              echo "::error::UUID mismatch for $target: binary=$bin_uuid dSYM=$dsym_uuid"
+              exit 1
+            fi
+            dwarf_file=$(find "$dsym/Contents/Resources/DWARF" -type f | head -1)
+            if [ -z "$dwarf_file" ] || ! otool -l "$dwarf_file" | grep -q "__debug_line"; then
+              echo "::error::Missing __debug_line DWARF section in $dsym"
+              exit 1
+            fi
+            mkdir -p "release-dsyms/$target"
+            cp -R "$dsym" "release-dsyms/$target/voxfusion-app.dSYM"
+          done
+
+      - name: Upload macOS debug symbols artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dsyms
+          path: release-dsyms/
+          retention-days: 30
+
+      - name: Upload macOS debug symbols to PostHog
+        id: posthog_symbols
+        continue-on-error: true
+        env:
+          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
+        run: |
+          if [ -n "$POSTHOG_PERSONAL_API_KEY" ]; then
+            export HOG_PERSONAL_API_KEY="$POSTHOG_PERSONAL_API_KEY"
+          fi
+          hog error-tracking upload \
+            release-dsyms/aarch64-apple-darwin \
+            release-dsyms/x86_64-apple-darwin \
+            --include-source \
+            --source-root "$GITHUB_WORKSPACE" \
+            --release-name voxfusion \
+            --release-version "$VERSION"
+
+      - name: Warn if PostHog debug symbol upload failed
+        if: steps.posthog_symbols.outcome == 'failure'
+        run: |
+          echo "::warning::Uploading macOS debug symbols to PostHog failed. Release dSYMs are saved in the release-dsyms workflow artifact; approve PostHog OIDC ('hog ci setup --scope error_tracking:write') or set the POSTHOG_PERSONAL_API_KEY secret for automatic uploads."
 
       # Belt and braces: assert both engines made it into both app bundles.
       - name: Verify bundled engines
@@ -431,9 +511,29 @@ jobs:
         run: |
           pwsh packages/app/scripts/fetch-llama-engine.ps1 -DestDir "$env:GITHUB_WORKSPACE\llama-staging-win"
 
+      - name: Setup PostHog CLI (hog)
+        continue-on-error: true
+        uses: PostHog/setup-hog@v1
+
+      - name: Resolve PostHog release
+        continue-on-error: true
+        env:
+          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
+        run: |
+          if ($env:POSTHOG_PERSONAL_API_KEY) {
+            $env:HOG_PERSONAL_API_KEY = $env:POSTHOG_PERSONAL_API_KEY
+          }
+          $raw = hog error-tracking release --release-name voxfusion --release-version $env:VERSION -o text
+          $releaseId = if ($raw) { ($raw | Out-String).Trim() } else { "" }
+          if ($LASTEXITCODE -eq 0 -and $releaseId) {
+            "POSTHOG_RELEASE_ID=$releaseId" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Host "Resolved PostHog release: $releaseId"
+          }
+
       - name: Build Windows installer and portable bundle
         env:
           VOXFUSION_RELEASE_BUILD: "1"
+          POSTHOG_RELEASE_ID: ${{ env.POSTHOG_RELEASE_ID }}
         run: |
           pwsh packages/app/scripts/bundle-windows.ps1 -LlamaDir "$env:GITHUB_WORKSPACE\llama-staging-win" -Installer -Zip
 

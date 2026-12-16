@@ -114,11 +114,20 @@ impl Updater for AppUpdater {
                         target: "updater",
                         "relaunch_failed executable={executable:?} error={error}"
                     );
+                    crate::analytics::capture_error(
+                        "updater_relaunch_failed",
+                        &error.to_string(),
+                        &[],
+                    );
                 }
             }
-            None => log::error!(target: "updater", "relaunch_failed error=no executable"),
+            None => {
+                log::error!(target: "updater", "relaunch_failed error=no executable");
+                crate::analytics::capture_error("updater_relaunch_failed", "no executable", &[]);
+            }
         }
 
+        crate::analytics::shutdown();
         std::process::exit(0);
     }
 }

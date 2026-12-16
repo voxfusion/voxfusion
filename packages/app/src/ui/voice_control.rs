@@ -38,6 +38,7 @@ pub fn init(cx: &mut App) {
 
     if let Err(error) = overlay::open(controller, None, cx) {
         log::error!(target: "voice", "overlay_window_failed error={error}");
+        crate::analytics::capture_error("overlay_window_failed", &error.to_string(), &[]);
     }
 }
 

@@ -28,6 +28,7 @@ log = "0.4"
 rusqlite = { version = "0.31", features = ["bundled", "functions"] }
 reqwest = { version = "0.12", features = ["stream"] }
 sha2 = "0.10"
+posthog = { version = "1", default-features = false, features = ["error-tracking", "tls"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 futures-util = "0.3"
@@ -104,7 +105,8 @@ whisper-sys = { path = "crates/whisper-sys" }
 debug = "line-tables-only"
 
 [profile.release]
-strip = true
+debug = "line-tables-only"
+strip = "symbols"
 lto = true
 codegen-units = 1
 opt-level = "s"

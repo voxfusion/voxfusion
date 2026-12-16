@@ -434,6 +434,14 @@ impl ModelSettings {
 
                     this.hide_download(&model_id);
                     if !was_cancelled && !message.contains(DOWNLOAD_CANCELLED_ERROR) {
+                        analytics::capture_error(
+                            "model_download_failed",
+                            &message,
+                            &[
+                                ("model", model_id.clone().into()),
+                                ("source", "settings".into()),
+                            ],
+                        );
                         this.error = Some(ModelError {
                             title_key: "settings.modelDownloadFailed",
                             detail: message.into(),

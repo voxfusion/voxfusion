@@ -1,4 +1,5 @@
-//! Anonymous usage analytics, sent to PostHog unless Do Not Track is set.
+//! Anonymous usage analytics and error tracking, sent to PostHog unless Do Not
+//! Track is set.
 //!
 //! The VoxFusion dashboard counts installations using the local analytics_id.
 //! Filter by the event property product=voxfusion and break down app_version
@@ -9,31 +10,44 @@
 //! Home page reported this event, missing background use and counting practice.
 //! Only launch and onboarding history can span that change reliably.
 
-use chrono::{DateTime, SecondsFormat, Utc};
-use gpui_kit::{App, Global};
-use serde_json::{Map, Value, json};
+use gpui_kit::App;
+use posthog::{
+    CaptureExceptionOptions, ClientOptions, ClientOptionsBuilder, ErrorTrackingOptionsBuilder,
+    Event,
+};
+use serde_json::Value;
+use std::fmt;
 use std::path::Path;
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
+use std::sync::OnceLock;
 
 use crate::paths;
 use crate::settings::SettingsStore;
 
 const POSTHOG_KEY: &str = "phc_n9Bb8O4Xw0diLGriQ4FKjrfHvUnFWDYcwo0fdBbd36m";
 const POSTHOG_HOST: &str = "https://eu.i.posthog.com";
-const CAPTURE_PATH: &str = "/i/v0/e/";
 
 /// Holds the random identifier that tells one installation's events from
-/// another's. It is created with the first event that is sent, so opting out
-/// via `DO_NOT_TRACK` leaves no identifier behind.
+/// another's. It is created only when analytics starts, so opting out via
+/// `DO_NOT_TRACK` leaves no identifier behind.
 const DISTINCT_ID_FILE: &str = "analytics_id";
 
-const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT_SECS: u64 = 10;
+const FLUSH_AT: usize = 20;
+const FLUSH_INTERVAL_MS: u64 = 2_000;
+const SHUTDOWN_TIMEOUT_MS: u64 = 2_000;
+const MAX_ERROR_MESSAGE_LEN: usize = 500;
 
-/// Set by `release.yml` for the builds it publishes. Only those report usage:
-/// development, CI and QA builds would each count as another user.
+/// Set by `release.yml` for the builds it publishes. Only those report usage
+/// and errors: development, CI and QA builds would each count as another user.
 const RELEASE_BUILD: bool = option_env!("VOXFUSION_RELEASE_BUILD").is_some();
+
+/// Optional PostHog release ID embedded at build time (used alongside macOS
+/// dSYM symbol uploads so error tracking links exceptions to their release).
+const RELEASE_ID: Option<&str> = option_env!("POSTHOG_RELEASE_ID");
+
+/// Populated once analytics initializes; serves both as the installation's
+/// anonymous distinct ID and as the enabled flag for non-UI threads.
+static DISTINCT_ID: OnceLock<String> = OnceLock::new();
 
 /// Returns whether the Console Do Not Track (`DO_NOT_TRACK`) environment
 /// variable asks the app not to send telemetry or non-essential background
@@ -57,20 +71,9 @@ pub fn do_not_track() -> bool {
     )
 }
 
-struct Analytics {
-    events: mpsc::Sender<Event>,
-}
-
-impl Global for Analytics {}
-
-struct Event {
-    name: String,
-    properties: Map<String, Value>,
-    captured_at: DateTime<Utc>,
-}
-
-/// Starts analytics unless Do Not Track, a prior saved opt-out, or a
-/// non-release / isolated profile disables it.
+/// Starts analytics and error tracking (including panic capture) unless Do Not
+/// Track, a prior saved opt-out, or a non-release / isolated profile disables
+/// it.
 pub fn init(cx: &mut App) {
     if do_not_track() {
         log::info!(target: "analytics", "disabled_by_do_not_track");
@@ -89,112 +92,278 @@ pub fn init(cx: &mut App) {
         return;
     }
 
-    let (events, queue) = mpsc::channel();
+    let options = match build_client_options(POSTHOG_HOST) {
+        Ok(options) => options,
+        Err(error) => {
+            log::debug!(target: "analytics", "options_invalid error={error}");
+            return;
+        }
+    };
 
-    let spawned = thread::Builder::new().name("analytics".into()).spawn({
-        let endpoint = format!("{POSTHOG_HOST}{CAPTURE_PATH}");
-        let distinct_id_file = paths::data_dir().join(DISTINCT_ID_FILE);
-
-        move || send_events(queue, &endpoint, &distinct_id_file)
-    });
-    if let Err(error) = spawned {
-        log::debug!(target: "analytics", "thread_spawn_failed error={error}");
+    if let Err(error) = posthog::init_global(options) {
+        log::debug!(target: "analytics", "init_failed error={error}");
         return;
     }
 
-    cx.set_global(Analytics { events });
+    let distinct_id_file = paths::data_dir().join(DISTINCT_ID_FILE);
+    let _ = DISTINCT_ID.set(load_distinct_id(&distinct_id_file));
 }
 
 /// Records `event` with `properties`.
-pub fn capture(cx: &App, event: &str, properties: &[(&str, Value)]) {
-    let Some(analytics) = cx.try_global::<Analytics>() else {
+pub fn capture(_cx: &App, event: &str, properties: &[(&str, Value)]) {
+    let Some(distinct_id) = DISTINCT_ID.get() else {
         return;
     };
 
-    // This project also receives events from other desktop apps. Keep the
-    // product and platform on every event, independent of person profiles.
-    let mut properties: Map<_, _> = properties
-        .iter()
-        .map(|(key, value)| (key.to_string(), value.clone()))
-        .collect();
-    properties.insert("product".into(), "voxfusion".into());
-    properties.insert("platform".into(), std::env::consts::OS.into());
-
-    let _ = analytics.events.send(Event {
-        name: event.to_string(),
-        properties,
-        captured_at: Utc::now(),
-    });
+    posthog::capture(build_event(event, distinct_id, properties));
 }
 
-/// Posts the queued events to `endpoint` one by one, off the main thread. A
-/// failed event is dropped: analytics must never get in the app's way.
-fn send_events(queue: mpsc::Receiver<Event>, endpoint: &str, distinct_id_file: &Path) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let client = reqwest::Client::builder().timeout(SEND_TIMEOUT).build();
-    let (runtime, client) = match (runtime, client) {
-        (Ok(runtime), Ok(client)) => (runtime, client),
-        (Err(error), _) => {
-            log::debug!(target: "analytics", "runtime_unavailable error={error}");
-            return;
-        }
-        (_, Err(error)) => {
-            log::debug!(target: "analytics", "client_unavailable error={error}");
-            return;
-        }
+/// Records a handled application error as a PostHog `$exception` event.
+///
+/// Safe to call from any thread; no-op when analytics/error tracking is
+/// disabled. Redacts local user home paths and bounds length before sending.
+#[inline(never)]
+pub fn capture_error(kind: &'static str, message: &str, properties: &[(&str, Value)]) {
+    let Some(distinct_id) = DISTINCT_ID.get() else {
+        return;
     };
 
-    let mut distinct_id = None;
+    let error = TrackedError::new(kind, message);
+    let options = build_exception_options(kind, distinct_id, properties);
+    if let Err(err) = posthog::capture_exception_with(&error, options) {
+        log::debug!(target: "analytics", "capture_error_failed kind={kind} error={err}");
+    }
+}
 
-    for event in queue {
-        let distinct_id = distinct_id.get_or_insert_with(|| load_distinct_id(distinct_id_file));
-        let body = payload(&event, distinct_id).to_string();
+/// Best-effort flush of queued analytics and error events before stopping the
+/// background worker.
+///
+/// The drain is bounded by `SHUTDOWN_TIMEOUT_MS`, though an HTTP request
+/// already in flight can still run up to `REQUEST_TIMEOUT_SECS`. During normal
+/// app quit, GPUI only gives quit handlers a short window (~200 ms), so events
+/// already flushed on the periodic timer or within that window are delivered.
+pub fn shutdown() {
+    if DISTINCT_ID.get().is_some() {
+        posthog::shutdown();
+    }
+}
 
-        match runtime.block_on(post(&client, endpoint, body)) {
-            Ok(status) if status.is_success() => {}
-            Ok(status) => {
-                log::debug!(target: "analytics", "capture_rejected event={} status={status}", event.name);
+fn build_client_options(host: &str) -> Result<ClientOptions, posthog::ClientOptionsBuilderError> {
+    let error_tracking = ErrorTrackingOptionsBuilder::default()
+        .capture_panics(true)
+        .in_app_exclude_paths(vec![
+            "analytics::capture_error".to_string(),
+            "src/analytics.rs".to_string(),
+        ])
+        .build()
+        .expect("default error tracking options are valid");
+
+    ClientOptionsBuilder::default()
+        .api_key(POSTHOG_KEY.to_string())
+        .host(host)
+        .is_server(false)
+        .request_timeout_seconds(REQUEST_TIMEOUT_SECS)
+        .flush_at(FLUSH_AT)
+        .flush_interval_ms(FLUSH_INTERVAL_MS)
+        .shutdown_timeout_ms(SHUTDOWN_TIMEOUT_MS)
+        .error_tracking(error_tracking)
+        .before_send(stamp_common_properties)
+        .on_error(|error| {
+            log::debug!(target: "analytics", "posthog_error error={error:?}");
+        })
+        .build()
+}
+
+/// Stamps VoxFusion identity, privacy sanitization, and personless processing
+/// on every outgoing event, including automatic panic `$exception` events
+/// captured by the SDK's panic hook.
+fn stamp_common_properties(mut event: Event) -> Option<Event> {
+    // This project also receives events from other desktop apps. Keep product,
+    // platform, and app_version on every event, independent of person profiles.
+    let _ = event.insert_prop("product", "voxfusion");
+    let _ = event.insert_prop("platform", std::env::consts::OS);
+    let _ = event.insert_prop("app_version", env!("CARGO_PKG_VERSION"));
+    if let Some(release_id) = RELEASE_ID.map(str::trim).filter(|id| !id.is_empty()) {
+        let _ = event.insert_prop("$release_id", release_id);
+    }
+    if event.event_name() == "$exception" {
+        sanitize_exception_event(&mut event);
+    }
+    // The user is never identified, so PostHog should not keep a person
+    // profile for them.
+    let _ = event.insert_option("process_person_profile", false);
+    Some(event)
+}
+
+/// Scrubs user-identifying paths and raw panic payloads from `$exception`
+/// events while preserving debug IDs, addresses, locations, and stack traces
+/// needed for server-side symbolication.
+fn sanitize_exception_event(event: &mut Event) {
+    if let Some(Value::Array(mut images)) = event.properties().get("$debug_images").cloned() {
+        for image in &mut images {
+            if let Some(code_file) = image.get_mut("code_file")
+                && let Some(path) = code_file.as_str()
+            {
+                *code_file = Value::String(path_basename(path).to_string());
             }
-            Err(error) => {
-                log::debug!(target: "analytics", "capture_failed event={} error={error}", event.name);
+        }
+        let _ = event.insert_prop("$debug_images", Value::Array(images));
+    }
+
+    let panic_file = event
+        .properties()
+        .get("$exception_panic_file")
+        .and_then(Value::as_str)
+        .map(sanitize_error_message);
+    if let Some(ref sanitized_file) = panic_file {
+        let _ = event.insert_prop("$exception_panic_file", sanitized_file.as_str());
+    }
+
+    let panic_line = event
+        .properties()
+        .get("$exception_panic_line")
+        .and_then(Value::as_u64);
+    let safe_panic_value = match (panic_file.as_deref(), panic_line) {
+        (Some(file), Some(line)) if !file.is_empty() => format!("panic at {file}:{line}"),
+        (Some(file), None) if !file.is_empty() => format!("panic at {file}"),
+        _ => "rust panic".to_string(),
+    };
+
+    if let Some(Value::Array(mut items)) = event.properties().get("$exception_list").cloned() {
+        let mut changed = false;
+        for item in &mut items {
+            let is_panic = item
+                .get("mechanism")
+                .and_then(|m| m.get("type"))
+                .and_then(Value::as_str)
+                == Some("panic")
+                || item.get("type").and_then(Value::as_str) == Some("Panic");
+            if is_panic {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("value".into(), Value::String(safe_panic_value.clone()));
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            let _ = event.insert_prop("$exception_list", Value::Array(items));
         }
     }
 }
 
-async fn post(
-    client: &reqwest::Client,
-    endpoint: &str,
-    body: String,
-) -> reqwest::Result<reqwest::StatusCode> {
-    let response = client
-        .post(endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await?;
-
-    Ok(response.status())
+fn path_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path)
 }
 
-/// The body of PostHog's capture request for `event`.
-fn payload(event: &Event, distinct_id: &str) -> Value {
-    let mut properties = Map::new();
-    properties.insert("app_version".into(), env!("CARGO_PKG_VERSION").into());
-    // The user is never identified, so PostHog should not keep a person
-    // profile for them.
-    properties.insert("$process_person_profile".into(), false.into());
-    properties.extend(event.properties.clone());
+fn build_event(name: &str, distinct_id: &str, properties: &[(&str, Value)]) -> Event {
+    let mut event = Event::new(name, distinct_id);
+    let _ = event.insert_option("process_person_profile", false);
+    for (key, value) in properties {
+        let _ = event.insert_prop(*key, value);
+    }
+    event
+}
 
-    json!({
-        "api_key": POSTHOG_KEY,
-        "event": event.name,
-        "distinct_id": distinct_id,
-        "timestamp": event.captured_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-        "properties": properties,
-    })
+fn build_exception_options(
+    kind: &'static str,
+    distinct_id: &str,
+    properties: &[(&str, Value)],
+) -> CaptureExceptionOptions {
+    let mut options = CaptureExceptionOptions::new()
+        .distinct_id(distinct_id)
+        .fingerprint(format!("voxfusion:{kind}"));
+    if let Ok(updated) = options.clone().option("process_person_profile", false) {
+        options = updated;
+    }
+    if let Ok(updated) = options.clone().property("$issue_name", kind) {
+        options = updated;
+    }
+    if let Ok(updated) = options.clone().property("error_kind", kind) {
+        options = updated;
+    }
+    for (key, value) in properties {
+        if let Ok(updated) = options.clone().property(*key, value) {
+            options = updated;
+        }
+    }
+    options
+}
+
+#[derive(Debug)]
+struct TrackedError(String);
+
+impl TrackedError {
+    fn new(kind: &'static str, message: &str) -> Self {
+        let sanitized = sanitize_error_message(message);
+        if sanitized.is_empty() {
+            Self(kind.to_string())
+        } else {
+            Self(sanitized)
+        }
+    }
+}
+
+impl fmt::Display for TrackedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TrackedError {}
+
+/// Removes local home directory usernames from error messages and caps length
+/// so personal directory names or huge buffers are never sent to PostHog.
+fn sanitize_error_message(message: &str) -> String {
+    let mut cleaned = message.trim().to_string();
+
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var) {
+            let home = home.trim_end_matches(['/', '\\']);
+            if !home.is_empty() {
+                cleaned = cleaned.replace(home, "~");
+            }
+        }
+    }
+
+    cleaned = redact_user_segment(&cleaned, "/Users/", '/');
+    cleaned = redact_user_segment(&cleaned, "/home/", '/');
+    cleaned = redact_user_segment(&cleaned, "\\Users\\", '\\');
+    cleaned = redact_user_segment(&cleaned, ":/Users/", '/');
+
+    if cleaned.len() > MAX_ERROR_MESSAGE_LEN {
+        let mut end = MAX_ERROR_MESSAGE_LEN;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+        cleaned.push_str("...");
+    }
+
+    cleaned
+}
+
+fn redact_user_segment(input: &str, marker: &str, sep: char) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(pos) = rest.find(marker) {
+        let after_marker = pos + marker.len();
+        out.push_str(&rest[..after_marker]);
+        let tail = &rest[after_marker..];
+        let seg_len = tail
+            .find(|c: char| c == sep || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']'))
+            .unwrap_or(tail.len());
+        if seg_len > 0 {
+            out.push_str("<redacted>");
+            rest = &tail[seg_len..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Reads the installation's identifier from `path`, creating it on first use.
@@ -222,62 +391,53 @@ fn load_distinct_id(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use serde_json::json;
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
-    use std::time::Instant;
-
-    fn event(name: &str, properties: Value) -> Event {
-        Event {
-            name: name.into(),
-            properties: properties.as_object().cloned().unwrap(),
-            captured_at: Utc.with_ymd_and_hms(2026, 3, 9, 4, 5, 6).unwrap()
-                + chrono::Duration::milliseconds(78),
-        }
-    }
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn payload_is_a_posthog_capture_request() {
-        let payload = payload(
-            &event("settings_model_changed", json!({ "model": "parakeet-v3" })),
+    fn event_carries_common_properties_and_personless_option() {
+        let event = stamp_common_properties(build_event(
+            "settings_model_changed",
             "0c1f6f4e-52e5-4b0c-9d55-0f4b7d1f2a3b",
-        );
+            &[("model", json!("parakeet-v3"))],
+        ))
+        .unwrap();
 
+        assert_eq!(event.event_name(), "settings_model_changed");
+        assert_eq!(event.distinct_id(), "0c1f6f4e-52e5-4b0c-9d55-0f4b7d1f2a3b");
+        assert_eq!(event.properties().get("model"), Some(&json!("parakeet-v3")));
+        assert_eq!(event.properties().get("product"), Some(&json!("voxfusion")));
         assert_eq!(
-            payload,
-            json!({
-                "api_key": "phc_n9Bb8O4Xw0diLGriQ4FKjrfHvUnFWDYcwo0fdBbd36m",
-                "event": "settings_model_changed",
-                "distinct_id": "0c1f6f4e-52e5-4b0c-9d55-0f4b7d1f2a3b",
-                "timestamp": "2026-03-09T04:05:06.078Z",
-                "properties": {
-                    "app_version": env!("CARGO_PKG_VERSION"),
-                    "$process_person_profile": false,
-                    "model": "parakeet-v3",
-                },
-            })
+            event.properties().get("platform"),
+            Some(&json!(std::env::consts::OS))
         );
-    }
-
-    #[test]
-    fn every_event_carries_the_app_version() {
-        let payload = payload(&event("app_opened", json!({})), "id");
-
         assert_eq!(
-            payload["properties"]["app_version"],
-            env!("CARGO_PKG_VERSION")
+            event.properties().get("app_version"),
+            Some(&json!(env!("CARGO_PKG_VERSION")))
+        );
+        assert_eq!(
+            event.options().get("process_person_profile"),
+            Some(&json!(false))
         );
     }
 
     #[test]
     fn page_views_keep_their_posthog_property_names() {
-        let payload = payload(
-            &event("$pageview", json!({ "$current_url": "/dictionary" })),
+        let event = stamp_common_properties(build_event(
+            "$pageview",
             "id",
-        );
+            &[("$current_url", json!("/dictionary"))],
+        ))
+        .unwrap();
 
-        assert_eq!(payload["event"], "$pageview");
-        assert_eq!(payload["properties"]["$current_url"], "/dictionary");
+        assert_eq!(event.event_name(), "$pageview");
+        assert_eq!(
+            event.properties().get("$current_url"),
+            Some(&json!("/dictionary"))
+        );
     }
 
     #[test]
@@ -313,7 +473,6 @@ mod tests {
         assert!(uuid::Uuid::parse_str(&id).is_ok());
     }
 
-    /// Waits for a connection for a few seconds.
     fn accept(listener: &TcpListener) -> Option<TcpStream> {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -332,34 +491,45 @@ mod tests {
         None
     }
 
-    /// Reads one HTTP request, answers it, and returns its head and body.
     fn serve_one(listener: &TcpListener) -> (String, Value) {
         let mut stream = accept(listener).expect("no request arrived");
-        let mut request = String::new();
+        let mut request = Vec::new();
 
         let (head, body) = loop {
             let mut buffer = [0; 4096];
             let read = stream.read(&mut buffer).unwrap();
-            assert_ne!(read, 0, "the request ended early: {request}");
-            request.push_str(std::str::from_utf8(&buffer[..read]).unwrap());
+            assert_ne!(read, 0, "the request ended early");
+            request.extend_from_slice(&buffer[..read]);
 
-            let Some((head, body)) = request.split_once("\r\n\r\n") else {
+            let Some(split) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
                 continue;
             };
+            let head = std::str::from_utf8(&request[..split]).unwrap().to_string();
+            let body_bytes = &request[split + 4..];
             let length: usize = head
                 .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .expect("no content-length")
-                .parse()
-                .unwrap();
-            if body.len() >= length {
-                break (head.to_string(), serde_json::from_str(body).unwrap());
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .expect("no content-length");
+            if body_bytes.len() >= length {
+                break (
+                    head,
+                    serde_json::from_slice(&body_bytes[..length]).unwrap(),
+                );
             }
         };
 
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-            .unwrap();
+        let response_body = r#"{"status":1}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
 
         (head, body)
     }
@@ -369,32 +539,30 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let distinct_id_file = directory.path().join(DISTINCT_ID_FILE);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}{CAPTURE_PATH}", listener.local_addr().unwrap());
+        let host = format!("http://{}", listener.local_addr().unwrap());
 
-        let (events, queue) = mpsc::channel();
-        let sender = thread::spawn({
-            let distinct_id_file = distinct_id_file.clone();
-            move || send_events(queue, &endpoint, &distinct_id_file)
-        });
+        let server = thread::spawn(move || serve_one(&listener));
 
-        events
-            .send(event("default_style_changed", json!({ "style": "casual" })))
-            .unwrap();
-        let (head, body) = serve_one(&listener);
+        let distinct_id = load_distinct_id(&distinct_id_file);
+        let client = posthog::client(build_client_options(&host).unwrap());
+        client.capture(build_event(
+            "default_style_changed",
+            &distinct_id,
+            &[("style", json!("casual"))],
+        ));
+        client.shutdown();
 
-        assert!(head.starts_with("POST /i/v0/e/ HTTP/1.1\r\n"), "{head}");
-        assert!(
-            head.contains("content-type: application/json\r\n"),
-            "{head}"
-        );
-        assert_eq!(body["event"], "default_style_changed");
-        assert_eq!(body["properties"]["style"], "casual");
+        let (head, body) = server.join().unwrap();
+        assert!(head.contains("POST "), "{head}");
+        let sent = &body["batch"][0];
+        assert_eq!(sent["event"], "default_style_changed");
+        assert_eq!(sent["properties"]["style"], "casual");
+        assert_eq!(sent["properties"]["product"], "voxfusion");
+        assert_eq!(sent["properties"]["app_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(sent["options"]["process_person_profile"], false);
         assert_eq!(
-            body["distinct_id"],
+            sent["distinct_id"],
             std::fs::read_to_string(&distinct_id_file).unwrap()
         );
-
-        drop(events);
-        sender.join().unwrap();
     }
 }
