@@ -3,6 +3,7 @@ export const common = {
 	"meta.description":
 		"VoxFusion is free, open-source dictation software for macOS and Windows. Hold a key to speak. VoxFusion types your words in any app, and speech recognition runs offline.",
 
+	"nav.blog": "Blog",
 	"nav.download": "Download",
 	"nav.github": "GitHub",
 

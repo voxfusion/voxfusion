@@ -8,6 +8,12 @@ interface Props {
 	type?: "website" | "article";
 	noindex?: boolean;
 	schema?: Record<string, unknown>;
+	image?: string;
+	imageAlt?: string;
+	publishedTime?: string;
+	modifiedTime?: string;
+	author?: string;
+	tags?: string[];
 }
 
 const {
@@ -17,11 +23,19 @@ const {
 	type = "website",
 	noindex = false,
 	schema,
+	image,
+	imageAlt: customImageAlt,
+	publishedTime,
+	modifiedTime,
+	author,
+	tags = [],
 } = Astro.props;
 const site = Astro.site ?? new URL("https://voxfusion.io");
 const canonicalUrl = new URL(Astro.url.pathname, site).toString();
-const imageUrl = new URL("/og.png?v=2026-11-29", site).toString();
+const usesDefaultImage = !image;
+const imageUrl = new URL(image ?? "/og.png?v=2026-11-29", site).toString();
 const imageAlt =
+	customImageAlt ??
 	"VoxFusion: offline dictation in any app. Free, open-source voice to text for Mac and Windows.";
 const ogLocales: Partial<Record<string, string>> = {
 	en: "en_US",
@@ -40,11 +54,15 @@ const locale = ogLocales[lang] ?? lang;
 <meta property="og:url" content={canonicalUrl} />
 <meta property="og:image" content={imageUrl} />
 <meta property="og:image:secure_url" content={imageUrl} />
-<meta property="og:image:type" content="image/png" />
-<meta property="og:image:width" content="1200" />
-<meta property="og:image:height" content="630" />
+{usesDefaultImage && <meta property="og:image:type" content="image/png" />}
+{usesDefaultImage && <meta property="og:image:width" content="1200" />}
+{usesDefaultImage && <meta property="og:image:height" content="630" />}
 <meta property="og:image:alt" content={imageAlt} />
 <meta property="og:locale" content={locale} />
+{type === "article" && publishedTime && <meta property="article:published_time" content={publishedTime} />}
+{type === "article" && modifiedTime && <meta property="article:modified_time" content={modifiedTime} />}
+{type === "article" && author && <meta property="article:author" content={author} />}
+{type === "article" && tags.map((tag) => <meta property="article:tag" content={tag} />)}
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:site" content="@voxfusion" />
 <meta name="twitter:title" content={title} />

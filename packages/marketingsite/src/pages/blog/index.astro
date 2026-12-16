@@ -1,0 +1,265 @@
+---
+import { defaultLang, getLocalizedPath, useTranslations } from "../../i18n/utils";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import { formatBlogDate, getPublishedBlogPosts } from "../../lib/blog";
+import { blogSchema, breadcrumbSchema, schemaGraph } from "../../seo";
+
+const lang = defaultLang;
+const t = useTranslations(lang);
+const title = t("blog.meta.title");
+const description = t("blog.meta.description");
+const posts = await getPublishedBlogPosts();
+const schema = schemaGraph(
+	blogSchema(description),
+	breadcrumbSchema([
+		{ name: "Home", path: "/" },
+		{ name: t("blog.title"), path: "/blog/" },
+	])
+);
+const downloadHref = getLocalizedPath("/download/", lang);
+const homeHref = getLocalizedPath("/", lang);
+---
+
+<BaseLayout
+	title={title}
+	description={description}
+	lang={lang}
+	schema={schema}
+	showNavLinks
+	ctaHref={downloadHref}
+	ctaLabel={`${t("nav.download")} →`}
+>
+	<main class="blog-page">
+		<header class="blog-header">
+			<h1>{t("blog.title")}</h1>
+			<p class="blog-subtitle">{t("blog.subtitle")}</p>
+		</header>
+
+		{posts.length === 0 ? (
+			<section class="blog-empty" aria-label={t("blog.empty.title")}>
+				<p class="empty-title">{t("blog.empty.title")}</p>
+				<p class="empty-description">{t("blog.empty.description")}</p>
+				<a href={homeHref} class="back-link">{t("legal.backToHome")}</a>
+			</section>
+		) : (
+			<div class="post-list">
+				{posts.map((post) => (
+					<article class="post-item">
+						<a href={post.url} class="post-link">
+							<div class="post-meta">
+								{post.pubDate && (
+									<time datetime={post.pubDate.toISOString()}>{formatBlogDate(post.pubDate)}</time>
+								)}
+								{post.pubDate && <span class="meta-sep" aria-hidden="true">/</span>}
+								<span>{post.readingTimeMinutes} {t("blog.minRead")}</span>
+							</div>
+
+							<h2 class="post-title">{post.title}</h2>
+
+							{post.description && <p class="post-description">{post.description}</p>}
+
+							<div class="post-footer">
+								{post.tags.length > 0 ? (
+									<ul class="post-tags" aria-label="Tags">
+										{post.tags.slice(0, 4).map((tag) => (
+											<li>{tag}</li>
+										))}
+									</ul>
+								) : (
+									<span />
+								)}
+								<span class="read-more">
+									{t("blog.readArticle")} <span class="read-arrow" aria-hidden="true">→</span>
+								</span>
+							</div>
+						</a>
+					</article>
+				))}
+			</div>
+		)}
+	</main>
+</BaseLayout>
+
+<style>
+	.blog-page {
+		max-width: 800px;
+		margin: 0 auto;
+		padding: 120px 32px 96px;
+		min-height: calc(100vh - 180px);
+	}
+
+	.blog-header {
+		margin-bottom: 48px;
+		padding-bottom: 32px;
+		border-bottom: 1px solid #222;
+	}
+
+	.blog-header h1 {
+		font-size: clamp(28px, 4.2vw, 40px);
+		font-weight: 700;
+		letter-spacing: -0.04em;
+		line-height: 1.15;
+		color: #f0f0f0;
+		margin-bottom: 14px;
+	}
+
+	.blog-subtitle {
+		font-size: 14px;
+		line-height: 1.75;
+		color: var(--text-2);
+		max-width: 56ch;
+	}
+
+	.blog-empty {
+		padding: 36px 28px;
+		background: var(--surface);
+		border: 1px solid #222;
+	}
+
+	.empty-title {
+		font-size: 15px;
+		font-weight: 600;
+		color: #e6e6e6;
+		margin-bottom: 10px;
+	}
+
+	.empty-description {
+		font-size: 13px;
+		line-height: 1.75;
+		color: var(--text-3);
+		margin-bottom: 24px;
+	}
+
+	.back-link {
+		font-size: 12px;
+		color: #ff4d19;
+		text-transform: uppercase;
+		letter-spacing: 0.1em;
+		transition: color 0.2s;
+	}
+
+	.back-link:hover {
+		color: #fff;
+	}
+
+	.post-list {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.post-item {
+		border-bottom: 1px solid #222;
+	}
+
+	.post-link {
+		display: block;
+		padding: 30px 0;
+		transition: border-color 0.2s var(--ease-out);
+	}
+
+	.post-meta {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 10px;
+		margin-bottom: 12px;
+		font-size: 12px;
+		color: var(--text-3);
+	}
+
+	.meta-sep {
+		color: #444;
+	}
+
+	.post-title {
+		font-size: clamp(18px, 2.4vw, 22px);
+		font-weight: 600;
+		line-height: 1.35;
+		letter-spacing: -0.025em;
+		color: #efefef;
+		margin-bottom: 12px;
+		transition: color 0.2s;
+	}
+
+	.post-link:hover .post-title {
+		color: #fff;
+	}
+
+	.post-description {
+		font-size: 13.5px;
+		line-height: 1.8;
+		color: var(--text-2);
+		margin-bottom: 20px;
+		max-width: 66ch;
+	}
+
+	.post-footer {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 14px;
+	}
+
+	.post-tags {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		list-style: none;
+	}
+
+	.post-tags li {
+		padding: 3px 8px;
+		font-size: 11px;
+		color: #9a9a9a;
+		background: #141414;
+		border: 1px solid #262626;
+	}
+
+	.read-more {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 12px;
+		color: #9a9a9a;
+		letter-spacing: 0.04em;
+		transition: color 0.2s;
+	}
+
+	.read-arrow {
+		display: inline-block;
+		transition: transform 0.2s var(--ease-out);
+	}
+
+	.post-link:hover .read-more {
+		color: #ff4d19;
+	}
+
+	.post-link:hover .read-arrow {
+		transform: translateX(3px);
+	}
+
+	@media (max-width: 768px) {
+		.blog-page {
+			padding: 100px 24px 64px;
+		}
+	}
+
+	@media (max-width: 540px) {
+		.blog-page {
+			padding: 96px 20px 56px;
+		}
+
+		.post-link {
+			padding: 24px 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.post-title,
+		.read-more,
+		.read-arrow {
+			transition: none;
+		}
+	}
+</style>
