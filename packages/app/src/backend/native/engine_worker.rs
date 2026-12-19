@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use super::models::{self, Engine};
 use super::parakeet;
 use super::whisper;
+use crate::memory;
 
 pub const ENGINE_WORKER_FLAG: &str = "--engine-worker";
 
@@ -258,6 +259,8 @@ struct ActiveWorker {
     /// while its PID is published here.
     pid: Option<u32>,
     model_path: PathBuf,
+    /// Remember a critical interruption even if killing the child clears it.
+    interrupted: bool,
 }
 
 #[derive(Default)]
@@ -363,10 +366,11 @@ fn ensure_watchdog() {
 /// a long-running or hung transcription during shutdown, memory pressure, or
 /// sleep.
 pub fn evict(reason: &str) {
-    let force_kill = matches!(reason, "shutdown" | "app_quit");
+    let shutdown = matches!(reason, "shutdown" | "app_quit");
+    let critical = reason == "memory_critical";
     let (idle_worker, force_killed_pid, deferred) = {
         let mut state = POOL.0.lock().unwrap_or_else(|e| e.into_inner());
-        if force_kill {
+        if shutdown {
             state.shutting_down = true;
         }
         let idle_worker = state.idle.take();
@@ -375,10 +379,10 @@ pub fn evict(reason: &str) {
         }
         let mut force_killed_pid = None;
         let mut deferred = false;
-        if let Some(active_pid) = state.in_flight.as_ref().map(|a| a.pid) {
-            state.pending_evict = true;
-            if force_kill {
-                if let Some(pid) = active_pid {
+        if let Some(active) = state.in_flight.as_mut() {
+            active.interrupted |= critical;
+            if shutdown || critical {
+                if let Some(pid) = active.pid {
                     // Holding `POOL.0` guarantees the in-flight owner has not
                     // cleared `in_flight` and therefore has not called `wait()`
                     // or `try_wait()` on this child yet, so `pid` cannot have
@@ -389,6 +393,7 @@ pub fn evict(reason: &str) {
             } else {
                 deferred = true;
             }
+            state.pending_evict = true;
         }
         POOL.1.notify_all();
         (idle_worker, force_killed_pid, deferred)
@@ -494,6 +499,12 @@ fn spawn_and_publish_worker(
         }
     }
 
+    if abort_on_pending_evict && memory::defer_warmup() {
+        release_reservation();
+        return Err("Warmup deferred to transcription.".into());
+    }
+    memory::check_speech_memory().inspect_err(|_| release_reservation())?;
+
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -511,6 +522,9 @@ fn spawn_and_publish_worker(
         Ok(c) => c,
         Err(e) => {
             release_reservation();
+            if e.kind() == std::io::ErrorKind::OutOfMemory {
+                return Err(memory::LOW_MEMORY_ERROR.into());
+            }
             return Err(format!("spawn engine worker: {e}"));
         }
     };
@@ -534,7 +548,8 @@ fn spawn_and_publish_worker(
     let pid = child.id();
     {
         let mut state = POOL.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.shutting_down || (abort_on_pending_evict && state.pending_evict) {
+        let interrupted = state.in_flight.as_ref().is_some_and(|a| a.interrupted);
+        if state.shutting_down || interrupted || (abort_on_pending_evict && state.pending_evict) {
             let shutting_down = state.shutting_down;
             state.in_flight = None;
             state.pending_evict = false;
@@ -546,6 +561,8 @@ fn spawn_and_publish_worker(
             let _ = child.wait();
             return Err(if shutting_down {
                 "Application is shutting down.".to_string()
+            } else if interrupted {
+                memory::LOW_MEMORY_ERROR.into()
             } else {
                 "Warmup cancelled by eviction.".to_string()
             });
@@ -603,6 +620,7 @@ fn send_request(
                 state.in_flight = Some(ActiveWorker {
                     pid: Some(worker.child.id()),
                     model_path: model_path.to_path_buf(),
+                    interrupted: false,
                 });
                 state.pending_evict = false;
                 Acquired::Reuse(worker)
@@ -614,6 +632,7 @@ fn send_request(
                 state.in_flight = Some(ActiveWorker {
                     pid: None,
                     model_path: model_path.to_path_buf(),
+                    interrupted: false,
                 });
                 state.pending_evict = false;
                 Acquired::NeedSpawn { old }
@@ -631,6 +650,7 @@ fn send_request(
             }
         };
 
+        let started = Instant::now();
         let io_result = write_frame(&mut worker.stdin, request, pcm)
             .and_then(|()| read_response(&mut worker.stdout));
 
@@ -659,9 +679,9 @@ fn send_request(
                 return Ok(resp);
             }
             Err(err) => {
-                let shutting_down = {
+                let (shutting_down, interrupted) = {
                     let mut state = POOL.0.lock().unwrap_or_else(|e| e.into_inner());
-                    state.in_flight = None;
+                    let interrupted = state.in_flight.take().is_some_and(|a| a.interrupted);
                     if state.pending_evict {
                         carry_evict = true;
                         state.pending_evict = false;
@@ -669,7 +689,7 @@ fn send_request(
                     state.closing_models.push(worker.model_path.clone());
                     let shutting_down = state.shutting_down;
                     POOL.1.notify_all();
-                    shutting_down
+                    (shutting_down, interrupted)
                 };
                 shutdown_and_untrack(worker);
                 if shutting_down {
@@ -679,6 +699,10 @@ fn send_request(
                     target: "engine",
                     "engine_worker_io_failed attempt={attempt} engine={engine:?} error={err}"
                 );
+                // Don't repeat a multi-GB allocation after a pressure warning.
+                if interrupted || memory::pressure_during(started.elapsed()) {
+                    return Err(memory::LOW_MEMORY_ERROR.into());
+                }
                 if attempt == 1 {
                     return Err(err);
                 }
@@ -805,6 +829,15 @@ pub fn warm_model_async(active: models::ActiveModel, model_id: String) {
     if !can_spawn_self() || is_shutting_down() {
         return;
     }
+    if memory::defer_warmup() {
+        log::info!(
+            target: "engine",
+            "engine_warmup_deferred model_id={model_id} pressure={:?} ram_gib={:?}",
+            memory::pressure(),
+            memory::physical_gib()
+        );
+        return;
+    }
     let Some(spec) = models::find_model(&model_id) else {
         return;
     };
@@ -859,6 +892,7 @@ pub fn warm_model_async(active: models::ActiveModel, model_id: String) {
                 state.in_flight = Some(ActiveWorker {
                     pid: None,
                     model_path: model_path.clone(),
+                    interrupted: false,
                 });
                 state.pending_evict = false;
                 old

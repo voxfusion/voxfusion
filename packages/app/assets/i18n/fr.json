@@ -204,6 +204,7 @@
 	"onboarding.retryDownload": "Réessayer le téléchargement",
 	"voiceControl.transcriptionFailed": "Échec de la transcription",
 	"voiceControl.unsupportedCpu": "CPU sans support AVX2",
+	"voiceControl.lowMemory": "Mémoire faible. Fermez des apps",
 	"voiceControl.recordingFailed": "Échec de l'enregistrement",
 	"voiceControl.typingFailed": "Impossible de saisir le texte",
 	"voiceControl.retry": "Réessayer",

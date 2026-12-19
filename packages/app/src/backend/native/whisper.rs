@@ -10,6 +10,7 @@ use whisper_sys::{TranscribeOptions, WhisperContext, WhisperContextParameters, W
 use super::db::DbState;
 use super::{apps, audio, cleanup, engine_worker, models, parakeet, sites};
 use crate::backend::TranscriptionResult;
+use crate::memory;
 
 #[cfg(target_os = "windows")]
 struct CachedWhisper {
@@ -373,6 +374,7 @@ pub fn transcribe_audio(
         active: !retain_recording,
     };
     let (model, model_path, _model_use) = models::begin_transcription(active)?;
+    memory::check_speech_memory()?;
 
     let start = Instant::now();
 
@@ -414,6 +416,11 @@ pub fn transcribe_audio(
         (style_key, default_dict, app_dict, site_dict)
     };
 
+    // Keep only one Metal model resident on small Macs. Release the previous
+    // cleanup worker before loading speech, including on a manual retry.
+    if memory::small_mac() || memory::pressure().elevated() {
+        cleanup::evict("speech_memory");
+    }
     let (mut text, detected_lang, warm, load_ms, infer_ms) = match model.engine {
         models::Engine::Parakeet => {
             let dictionary = merge_dictionaries(
@@ -454,6 +461,7 @@ pub fn transcribe_audio(
         }
     };
 
+    drop(audio_data);
     let mut cleanup_ms = 0u64;
     if !command_mode && cleanup::is_enabled() && !text.trim().is_empty() {
         let language_ok = match detected_lang.as_deref() {
@@ -466,9 +474,14 @@ pub fn transcribe_audio(
                 "cleanup_skipped_unsupported_language lang={:?}",
                 detected_lang
             );
+        } else if memory::pressure().elevated() {
+            log::info!(target: "cleanup", "cleanup_skipped_memory_pressure");
         } else if cleanup::engine_available() {
             match models::begin_cleanup() {
                 Ok((_cleanup_model, cleanup_path, _cleanup_guard)) => {
+                    if memory::small_mac() {
+                        engine_worker::evict("cleanup_memory");
+                    }
                     match cleanup::clean_text(
                         &cleanup_path,
                         app_name,

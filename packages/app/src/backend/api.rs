@@ -658,6 +658,15 @@ pub enum PermissionState {
     Prompt,
 }
 
+/// Captured by the input watchdog before stream teardown can delay reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputStall {
+    pub callback_age_ms: Option<u64>,
+    pub processed_age_ms: Option<u64>,
+    pub pressure: crate::memory::Pressure,
+}
+
 /// Everything the services and windows tell each other. The serialized names
 /// are the event names of the Tauri app this was ported from, which the
 /// fixture scripts still use.
@@ -690,6 +699,8 @@ pub enum AppEvent {
         message: String,
         #[serde(default)]
         recording_id: Option<u64>,
+        #[serde(default)]
+        stall: Option<InputStall>,
     },
     AudioDevicesChanged,
     AccessibilityChanged,

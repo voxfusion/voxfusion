@@ -28,6 +28,7 @@ use crate::backend::{
     FrontmostApp, InstalledApp, ModelInfo, PermissionState, SiteDictionary, SiteStyle,
     TargetIdentity, Transcription, TranscriptionCursor, TranscriptionPage, TranscriptionResult,
 };
+use crate::memory;
 
 pub use cleanup::{
     begin_shutdown as shutdown_cleanup_worker, os_supported as cleanup_os_supported,
@@ -55,6 +56,29 @@ pub struct NativeBackend {
 }
 
 impl NativeBackend {
+    fn report_low_memory(&self, stage: &'static str) {
+        let model = models::find_model(&models::active_model_id(&self.active_model));
+        let model_id = model.map(|m| m.id).unwrap_or("unknown");
+        let pressure = memory::pressure();
+        let ram = memory::physical_gib();
+        let cleanup_enabled = cleanup::is_enabled();
+        log::error!(
+            target: "engine",
+            "model_low_memory stage={stage} model={model_id} pressure={pressure:?} ram_gib={ram:?} cleanup_enabled={cleanup_enabled}"
+        );
+        crate::analytics::capture_error(
+            "model_low_memory",
+            memory::LOW_MEMORY_ERROR,
+            &[
+                ("stage", stage.into()),
+                ("model_id", model_id.into()),
+                ("memory_pressure", serde_json::json!(pressure)),
+                ("ram_gib", ram.into()),
+                ("cleanup_enabled", cleanup_enabled.into()),
+            ],
+        );
+    }
+
     /// Opens the database, loads the model selection and starts reporting
     /// audio device and Accessibility changes. One per process: the watchers
     /// and the global shortcuts report to the first one made.
@@ -154,6 +178,7 @@ impl Backend for NativeBackend {
     }
 
     fn start_recording(&self, device_name: Option<String>, recording_id: u64) -> CommandResult<()> {
+        memory::check_speech_memory().inspect_err(|_| self.report_low_memory("recording_start"))?;
         audio::start_recording_with_device(&self.events, device_name, recording_id)
     }
 
@@ -198,6 +223,11 @@ impl Backend for NativeBackend {
             retain_recording,
             command_mode,
         )
+        .inspect_err(|error| {
+            if error == memory::LOW_MEMORY_ERROR {
+                self.report_low_memory("transcription");
+            }
+        })
     }
 
     fn discard_recording(&self, audio_path: &Path) -> CommandResult<()> {

@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::microphones::{self, InputKind};
-use crate::backend::{AppEvent, AudioDevice, EventSender};
+use crate::backend::{AppEvent, AudioDevice, EventSender, InputStall};
 
 type Wav = WavWriter<BufWriter<File>>;
 type WavWriterHandle = Arc<Mutex<Option<Wav>>>;
@@ -57,6 +57,7 @@ struct Input {
 struct InputClock {
     opened_ms: u64,
     last_input_ms: AtomicU64,
+    last_processed_ms: AtomicU64,
 }
 
 static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
@@ -313,6 +314,7 @@ fn open_input(
     let clock = Arc::new(InputClock {
         opened_ms: elapsed_ms(),
         last_input_ms: AtomicU64::new(NO_INPUT_YET),
+        last_processed_ms: AtomicU64::new(NO_INPUT_YET),
     });
     let current = Arc::new(AtomicBool::new(current));
 
@@ -345,7 +347,7 @@ fn open_input(
         // Errors can arrive on CoreAudio's realtime thread; tear down elsewhere.
         let events = err_events.clone();
         let message = err.to_string();
-        std::thread::spawn(move || fail_recording(id, &events, message));
+        std::thread::spawn(move || fail_recording(id, &events, message, None));
     };
 
     let mut handle_f32 = move |data: &[f32]| {
@@ -365,6 +367,9 @@ fn open_input(
                 &data_events,
                 &mut last_level_emit_ms,
             );
+            data_clock
+                .last_processed_ms
+                .store(elapsed_ms(), Ordering::Relaxed);
         }
     };
 
@@ -579,7 +584,7 @@ pub fn stop_recording_with_device() -> Result<PathBuf, String> {
 
 /// Ends recording `id` after its input failed: releases the device, drops the
 /// partial WAV and tells the interface. A no-op if that recording already ended.
-fn fail_recording(id: u64, events: &EventSender, message: String) {
+fn fail_recording(id: u64, events: &EventSender, message: String, stall: Option<InputStall>) {
     let recording = match RECORDING.lock() {
         Ok(mut active)
             if active
@@ -594,13 +599,17 @@ fn fail_recording(id: u64, events: &EventSender, message: String) {
         return;
     };
 
-    log::error!(target: "audio", "recording stream error id={id}: {message}");
-    discard_recording_file(&recording.sink.writer, &recording.save_path);
-    close_stream(recording.input.stream);
+    log::error!(target: "audio", "recording stream error id={id}: {message} stall={stall:?}");
+    // A stalled callback may still hold the writer. Report the failure
+    // before waiting on it so the overlay can reset and restore media.
+    recording.input.current.store(false, Ordering::Relaxed);
     events.emit(AppEvent::RecordingError {
         message,
         recording_id: Some(id),
+        stall,
     });
+    close_stream(recording.input.stream);
+    discard_recording_file(&recording.sink.writer, &recording.save_path);
 }
 
 /// Pauses and drops a capture stream on a detached thread. CoreAudio teardown
@@ -654,10 +663,18 @@ fn watch_input(id: u64, events: EventSender) {
             (now_ms.saturating_sub(last_ms), INPUT_STALL_TIMEOUT)
         };
         if silent_for > timeout.as_millis() as u64 {
+            // Compare callback entry and completion without logging or
+            // querying the OS from CoreAudio's realtime thread.
+            let age = |ms| (ms != NO_INPUT_YET).then(|| now_ms.saturating_sub(ms));
             fail_recording(
                 id,
                 &events,
                 format!("Input device delivered no audio for {silent_for} ms"),
+                Some(InputStall {
+                    callback_age_ms: age(last_ms),
+                    processed_age_ms: age(clock.last_processed_ms.load(Ordering::Relaxed)),
+                    pressure: crate::memory::pressure(),
+                }),
             );
             return;
         }
