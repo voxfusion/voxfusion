@@ -140,6 +140,9 @@ pub fn transcribe(
                 });
             }
             Ok(None) => {}
+            Err(err) if err == crate::memory::LOW_MEMORY_ERROR || crate::memory::pressure().elevated() => {
+                return Err(err);
+            }
             Err(err) => {
                 log::warn!(target: "engine", "parakeet_worker_fallback error={err}");
             }
@@ -147,6 +150,7 @@ pub fn transcribe(
     }
 
     // Fallback path: invoke the `crispasr` CLI subprocess directly.
+    crate::memory::check_speech_memory()?;
     let binary = resolve_binary().ok_or_else(missing_engine_error)?;
     let wav_path = write_temp_wav_16k(audio_path, samples)?;
     let t0 = std::time::Instant::now();
@@ -303,6 +307,9 @@ fn transcribe_qwen3_chunk(
             });
         }
         Ok(None) => {}
+        Err(err) if err == crate::memory::LOW_MEMORY_ERROR || crate::memory::pressure().elevated() => {
+            return Err(err);
+        }
         Err(err) => {
             log::warn!(target: "engine", "qwen3_worker_fallback error={err}");
         }
@@ -312,6 +319,7 @@ fn transcribe_qwen3_chunk(
     // Disable external LID so CrispASR never tries to download a separate LID
     // model or misclassify Russian speech, and pass the same sanitized system
     // context as the warm worker via `--ask`.
+    crate::memory::check_speech_memory()?;
     let binary = resolve_binary().ok_or_else(missing_engine_error)?;
     let wav_path = write_temp_wav_16k(audio_path, samples)?;
     let t0 = std::time::Instant::now();

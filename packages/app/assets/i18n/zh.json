@@ -204,6 +204,7 @@
 	"onboarding.retryDownload": "重试下载",
 	"voiceControl.transcriptionFailed": "转录失败",
 	"voiceControl.unsupportedCpu": "CPU 不支持 AVX2",
+	"voiceControl.lowMemory": "内存不足，请关闭其他应用",
 	"voiceControl.recordingFailed": "录音失败",
 	"voiceControl.typingFailed": "无法输入文字",
 	"voiceControl.retry": "重试",

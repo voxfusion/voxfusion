@@ -204,6 +204,7 @@
 	"onboarding.retryDownload": "Повторить загрузку",
 	"voiceControl.transcriptionFailed": "Ошибка транскрипции",
 	"voiceControl.unsupportedCpu": "Процессор не поддерживает AVX2",
+	"voiceControl.lowMemory": "Мало памяти. Закройте приложения",
 	"voiceControl.recordingFailed": "Ошибка записи",
 	"voiceControl.typingFailed": "Не удалось ввести текст",
 	"voiceControl.retry": "Повторить",

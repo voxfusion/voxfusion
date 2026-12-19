@@ -808,7 +808,7 @@ pub fn begin_shutdown() {
 /// Pre-warms `llama-server` with the cleanup model on a background thread so
 /// recording start or toggling cleanup on hides model load time.
 pub fn warm_async() {
-    if !is_enabled() {
+    if !is_enabled() || crate::memory::defer_warmup() {
         return;
     }
     let Some(binary) = resolve_binary() else {
@@ -848,7 +848,7 @@ pub fn warm_async() {
                 // Another cleanup or warmup is already running.
                 return;
             };
-            if !is_enabled() {
+            if !is_enabled() || crate::memory::defer_warmup() {
                 return;
             }
             let Ok((_model, path, _guard)) = models::begin_cleanup() else {
@@ -923,6 +923,9 @@ fn spawn_server(
     for attempt in 0..max_attempts.max(1) {
         if !is_epoch_active(expected_epoch) {
             return Err("Cleanup aborted".to_string());
+        }
+        if crate::memory::pressure().elevated() {
+            return Err("Skipping text cleanup due to memory pressure".into());
         }
         if Instant::now() >= deadline {
             return Err("Timed out before starting llama-server".to_string());

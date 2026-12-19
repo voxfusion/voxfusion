@@ -32,6 +32,7 @@ const WINDOW_WIDTH_HANDS_FREE: f32 = 140.;
 const WINDOW_WIDTH_COMMAND_COMPACT: f32 = 136.;
 const WINDOW_WIDTH_COMMAND_HANDS_FREE: f32 = 140.;
 const WINDOW_WIDTH_ERROR: f32 = 320.;
+const WINDOW_WIDTH_LOW_MEMORY: f32 = 380.;
 
 /// The key code of Escape, which has its own shortcut while recording.
 #[cfg(target_os = "windows")]
@@ -51,6 +52,7 @@ const TRANSCRIPTION_CREATED_DELAY: Duration = Duration::from_millis(1000);
 
 const RECORDING_FAILED: &str = "voiceControl.recordingFailed";
 const TRANSCRIPTION_FAILED: &str = "voiceControl.transcriptionFailed";
+const LOW_MEMORY: &str = "voiceControl.lowMemory";
 const COMMAND_FAILED: &str = "voiceControl.commandFailed";
 const COMMAND_NEEDS_AUTH: &str = "voiceControl.commandNeedsAuth";
 const COMMAND_TIMED_OUT: &str = "voiceControl.commandTimedOut";
@@ -378,7 +380,8 @@ impl VoiceController {
             AppEvent::RecordingError {
                 message,
                 recording_id,
-            } => self.recording_failed(message, *recording_id, cx),
+                stall,
+            } => self.recording_failed(message, *recording_id, *stall, cx),
             _ => {}
         }
     }
@@ -717,8 +720,7 @@ impl VoiceController {
         self.pending_screen_context = None;
         let lifecycle = self.lifecycle.clone();
         let pending = self.pending.clone();
-        // Pre-warm the active model (and the cleanup model when enabled) in
-        // parallel so model load & Metal shader init overlap with speech.
+        // The native workers defer speculative loads on memory-constrained Macs.
         let cleanup_enabled =
             mode != RecordingMode::Command && SettingsStore::get(cx).text_cleanup_enabled;
         let warm_command_provider = (mode == RecordingMode::Command)
@@ -860,12 +862,18 @@ impl VoiceController {
                     target: "voice",
                     "start_recording_failed error={error} has_selected_microphone={has_selected_microphone}"
                 );
-                analytics::capture_error(
-                    "start_recording_failed",
-                    &error,
-                    &[("has_selected_microphone", has_selected_microphone.into())],
-                );
-                return Self::show_error(&this, cx, RECORDING_FAILED, RECORDING_ERROR_HIDE, None, None, None)
+                let message = if error == crate::memory::LOW_MEMORY_ERROR {
+                    // The backend already reported this with the model and RAM.
+                    LOW_MEMORY
+                } else {
+                    analytics::capture_error(
+                        "start_recording_failed",
+                        &error,
+                        &[("has_selected_microphone", has_selected_microphone.into())],
+                    );
+                    RECORDING_FAILED
+                };
+                return Self::show_error(&this, cx, message, RECORDING_ERROR_HIDE, None, None, None)
                     .await;
             }
 
@@ -1403,6 +1411,7 @@ impl VoiceController {
         &mut self,
         message: &str,
         recording_id: Option<u64>,
+        stall: Option<backend::InputStall>,
         cx: &mut Context<Self>,
     ) {
         log::error!(
@@ -1430,7 +1439,25 @@ impl VoiceController {
             }
         }
 
-        analytics::capture_error("recording_error_event", message, &[]);
+        let error_key = if stall.is_some_and(|s| s.pressure.elevated()) {
+            LOW_MEMORY
+        } else {
+            RECORDING_FAILED
+        };
+        analytics::capture_error(
+            "recording_error_event",
+            message,
+            &[
+                ("memory_pressure", serde_json::json!(stall.map(|s| s.pressure))),
+                ("callback_age_ms", stall.and_then(|s| s.callback_age_ms).into()),
+                ("processed_age_ms", stall.and_then(|s| s.processed_age_ms).into()),
+                ("ram_gib", crate::memory::physical_gib().into()),
+                (
+                    "cleanup_enabled",
+                    SettingsStore::get(cx).text_cleanup_enabled.into(),
+                ),
+            ],
+        );
 
         self.active_recording_id = None;
         self.set_recording(None, cx);
@@ -1451,7 +1478,7 @@ impl VoiceController {
 
         cx.spawn(async move |this, cx| {
             restore.await;
-            Self::show_error(&this, cx, RECORDING_FAILED, RECORDING_ERROR_HIDE, None, None, None).await
+            Self::show_error(&this, cx, error_key, RECORDING_ERROR_HIDE, None, None, None).await
         })
         .detach();
     }
@@ -1749,11 +1776,14 @@ impl VoiceController {
                     return Ok(());
                 }
                 log::error!(target: "voice", "transcription_failed error={error}");
-                analytics::capture_error(
-                    "transcription_failed",
-                    &error,
-                    &[("is_command", is_command.into())],
-                );
+                let low_memory = error == crate::memory::LOW_MEMORY_ERROR;
+                if !low_memory {
+                    analytics::capture_error(
+                        "transcription_failed",
+                        &error,
+                        &[("is_command", is_command.into())],
+                    );
+                }
                 let unsupported_cpu = error == crate::backend::native::UNSUPPORTED_CPU_ERROR;
                 let (save_history, screen_context_enabled) = cx.update(|cx| {
                     let s = SettingsStore::get(cx);
@@ -1792,16 +1822,24 @@ impl VoiceController {
                     }
                     None
                 };
-                let message = if unsupported_cpu {
+                let message = if low_memory {
+                    LOW_MEMORY
+                } else if unsupported_cpu {
                     UNSUPPORTED_CPU
                 } else {
                     TRANSCRIPTION_FAILED
+                };
+                // Give the user time to quit other apps before retrying.
+                let timeout = if low_memory && retry.is_some() {
+                    Duration::from_secs(30)
+                } else {
+                    TRANSCRIPTION_ERROR_HIDE
                 };
                 return Self::show_error(
                     this,
                     cx,
                     message,
-                    TRANSCRIPTION_ERROR_HIDE,
+                    timeout,
                     retry,
                     None,
                     is_command.then(|| (generation, command_cancel.clone())),
@@ -2410,7 +2448,11 @@ impl VoiceController {
             });
             this.window = WindowRequest {
                 visible: true,
-                width: WINDOW_WIDTH_ERROR,
+                width: if message == LOW_MEMORY {
+                    WINDOW_WIDTH_LOW_MEMORY
+                } else {
+                    WINDOW_WIDTH_ERROR
+                },
             };
             cx.notify();
 
