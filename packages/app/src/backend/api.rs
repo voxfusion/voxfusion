@@ -667,6 +667,22 @@ pub struct InputStall {
     pub pressure: crate::memory::Pressure,
 }
 
+/// An input failure can win the race with Stop before its event reaches the UI.
+#[derive(Debug)]
+pub enum StopRecordingError {
+    Input {
+        message: String,
+        stall: Option<InputStall>,
+    },
+    Other(String),
+}
+
+impl From<String> for StopRecordingError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 /// Everything the services and windows tell each other. The serialized names
 /// are the event names of the Tauri app this was ported from, which the
 /// fixture scripts still use.
@@ -768,7 +784,7 @@ pub trait Backend: Send + Sync + 'static {
     // ---- recording ----
     fn list_audio_devices(&self) -> CommandResult<Vec<AudioDevice>>;
     fn start_recording(&self, device_name: Option<String>, recording_id: u64) -> CommandResult<()>;
-    fn stop_recording(&self) -> CommandResult<PathBuf>;
+    fn stop_recording(&self) -> Result<PathBuf, StopRecordingError>;
     fn mute_media_for_recording(&self) -> CommandResult<()>;
     fn muffle_media_for_recording(&self);
     fn restore_media_after_recording(&self) -> CommandResult<()>;
