@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::microphones::{self, InputKind};
-use crate::backend::{AppEvent, AudioDevice, EventSender, InputStall};
+use crate::backend::{AppEvent, AudioDevice, EventSender, InputStall, StopRecordingError};
 
 type Wav = WavWriter<BufWriter<File>>;
 type WavWriterHandle = Arc<Mutex<Option<Wav>>>;
@@ -44,6 +44,7 @@ struct Sink {
 
 /// A microphone feeding a recording.
 struct Input {
+    device: cpal::Device,
     stream: SafeStream,
     kind: InputKind,
     clock: Arc<InputClock>,
@@ -60,7 +61,16 @@ struct InputClock {
     last_processed_ms: AtomicU64,
 }
 
-static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
+struct Recorder {
+    active: Option<Recording>,
+    // Keep the cause until Stop consumes it or another recording starts.
+    interruption: Option<StopRecordingError>,
+}
+
+static RECORDER: Mutex<Recorder> = Mutex::new(Recorder {
+    active: None,
+    interruption: None,
+});
 /// Gates creating temporary recordings or Parakeet scratch WAVs against app
 /// shutdown so a background worker cannot create a new file after shutdown
 /// starts cleaning up pending recordings.
@@ -106,9 +116,8 @@ pub fn while_not_shutting_down<T>(f: impl FnOnce() -> Result<T, String>) -> Resu
 /// How long a newly opened input may take to deliver its first samples.
 /// Bluetooth microphones switch profiles when opened and can take seconds.
 const FIRST_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a running input may stop delivering samples before the device
-/// is treated as lost. cpal does not report an unplugged device when it is
-/// also the system default input; the stream only goes quiet.
+/// How long a running input may stop delivering samples before recovery.
+/// CPAL may not report a disconnect when the mic is the system default.
 const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 const INPUT_WATCHDOG_INTERVAL: Duration = Duration::from_millis(250);
 const NO_INPUT_YET: u64 = u64::MAX;
@@ -227,8 +236,8 @@ pub fn start_recording_with_device(
     device_name: Option<String>,
     id: u64,
 ) -> Result<(), String> {
-    let mut active = RECORDING.lock().map_err(|err| err.to_string())?;
-    if active.is_some() {
+    let mut recorder = RECORDER.lock().map_err(|err| err.to_string())?;
+    if recorder.active.is_some() {
         return Err("Recording is already in progress.".to_string());
     }
 
@@ -272,13 +281,14 @@ pub fn start_recording_with_device(
 
     // Only publish the recording once the stream is running — any error above
     // leaves the recorder ready for a retry.
-    *active = Some(Recording {
+    recorder.interruption = None;
+    recorder.active = Some(Recording {
         sink,
         input,
         switching_input: false,
         save_path,
     });
-    drop(active);
+    drop(recorder);
 
     log::info!(
         target: "audio",
@@ -288,10 +298,9 @@ pub fn start_recording_with_device(
         config.channels
     );
 
-    let watchdog_events = events.clone();
     let spawned = std::thread::Builder::new()
         .name("audio-input-watchdog".into())
-        .spawn(move || watch_input(id, watchdog_events));
+        .spawn(move || watch_input(id));
     if let Err(err) = spawned {
         log::warn!(target: "audio", "input watchdog not started id={id} error={err}");
     }
@@ -332,7 +341,7 @@ fn open_input(
 
     // Surface stream errors (e.g. mic unplugged mid-recording) to the interface
     // and release the recorder so the next hotkey press can start fresh.
-    let err_events = sink.events.clone();
+    let err_clock = clock.clone();
     let err_current = current.clone();
     let err_fn = move |err: StreamError| {
         if matches!(err, StreamError::BufferUnderrun) {
@@ -345,19 +354,23 @@ fn open_input(
             return;
         }
         // Errors can arrive on CoreAudio's realtime thread; tear down elsewhere.
-        let events = err_events.clone();
+        let clock = err_clock.clone();
         let message = err.to_string();
-        std::thread::spawn(move || fail_recording(id, &events, message, None));
+        std::thread::spawn(move || fail_recording(id, &clock, message, None));
     };
 
     let mut handle_f32 = move |data: &[f32]| {
+        if data.is_empty() {
+            return;
+        }
         data_clock
             .last_input_ms
             .store(elapsed_ms(), Ordering::Relaxed);
         // `current` is read under the writer's lock, which switching
         // microphones takes: no sample of the previous microphone
         // follows one of the next.
-        if let Ok(mut guard) = data_writer.try_lock()
+        if data_current.load(Ordering::Relaxed)
+            && let Ok(mut guard) = data_writer.try_lock()
             && data_current.load(Ordering::Relaxed)
             && let Some(writer) = guard.as_mut()
         {
@@ -432,6 +445,7 @@ fn open_input(
     stream.play().map_err(|err| err.to_string())?;
 
     Ok(Input {
+        device: device.clone(),
         stream: SafeStream(stream),
         kind,
         clock,
@@ -464,6 +478,27 @@ where
         .map_err(|err| err.to_string())
 }
 
+/// Prepare a second stream without writing over the current microphone.
+fn open_replacement(
+    sink: &Sink,
+    device: &cpal::Device,
+    kind: InputKind,
+) -> Result<(Input, cpal::StreamConfig), String> {
+    let supported = device
+        .default_input_config()
+        .map_err(|err| err.to_string())?;
+    let config = supported.config();
+    let input = open_input(
+        sink,
+        device,
+        kind,
+        &config,
+        supported.sample_format(),
+        false,
+    )?;
+    Ok((input, config))
+}
+
 /// Reports a lid change. When the lid closes during a recording from the
 /// built-in microphone, another microphone takes over.
 pub fn lid_changed(closed: bool) {
@@ -485,8 +520,9 @@ pub fn lid_changed(closed: bool) {
 /// was said so far stays in the file, and the next microphone's samples are
 /// converted to its format.
 fn take_over_from_built_in_microphone() {
-    let sink = RECORDING.lock().ok().and_then(|mut active| {
-        let recording = active
+    let sink = RECORDER.lock().ok().and_then(|mut recorder| {
+        let recording = recorder
+            .active
             .as_mut()
             .filter(|recording| recording.input.kind == InputKind::BuiltIn)?;
         recording.switching_input = true;
@@ -501,21 +537,20 @@ fn take_over_from_built_in_microphone() {
     let input = microphones::replacement(&host)
         .ok_or_else(|| "no other microphone".to_string())
         .and_then(|(device, kind)| {
-            let supported = device
-                .default_input_config()
-                .map_err(|err| err.to_string())?;
-            let sample_format = supported.sample_format();
-            let config = supported.config();
-            let input = open_input(&sink, &device, kind, &config, sample_format, false)?;
+            let (input, config) = open_replacement(&sink, &device, kind)?;
             Ok((input, read_device_name(&device).unwrap_or_default(), config))
         });
 
-    let Ok(mut active) = RECORDING.lock() else {
+    let Ok(mut recorder) = RECORDER.lock() else {
         return;
     };
-    let Some(recording) = active.as_mut().filter(|recording| recording.sink.id == id) else {
+    let Some(recording) = recorder
+        .active
+        .as_mut()
+        .filter(|recording| recording.sink.id == id)
+    else {
         // The recording ended meanwhile.
-        drop(active);
+        drop(recorder);
         if let Ok((input, _, _)) = input {
             close_stream(input.stream);
         }
@@ -537,7 +572,7 @@ fn take_over_from_built_in_microphone() {
     }
     let kind = input.kind;
     let previous = std::mem::replace(&mut recording.input, input);
-    drop(active);
+    drop(recorder);
     close_stream(previous.stream);
 
     log::info!(
@@ -548,13 +583,20 @@ fn take_over_from_built_in_microphone() {
     );
 }
 
-pub fn stop_recording_with_device() -> Result<PathBuf, String> {
-    let recording = RECORDING
-        .lock()
-        .map_err(|err| err.to_string())?
-        .take()
-        .ok_or("No recording in progress.".to_string())?;
+pub fn stop_recording_with_device() -> Result<PathBuf, StopRecordingError> {
+    let recording = {
+        let mut recorder = RECORDER.lock().map_err(|err| err.to_string())?;
+        match recorder.active.take() {
+            Some(recording) => recording,
+            None => {
+                return Err(recorder.interruption.take().unwrap_or_else(|| {
+                    StopRecordingError::Other("No recording in progress.".into())
+                }));
+            }
+        }
+    };
 
+    recording.input.current.store(false, Ordering::Relaxed);
     // Take the writer first so callbacks still in flight stop writing.
     let writer = recording
         .sink
@@ -575,7 +617,7 @@ pub fn stop_recording_with_device() -> Result<PathBuf, String> {
                 );
                 record_failed_discard(&recording.save_path);
             }
-            return Err(err.to_string());
+            return Err(err.to_string().into());
         }
     }
 
@@ -584,26 +626,34 @@ pub fn stop_recording_with_device() -> Result<PathBuf, String> {
 
 /// Ends recording `id` after its input failed: releases the device, drops the
 /// partial WAV and tells the interface. A no-op if that recording already ended.
-fn fail_recording(id: u64, events: &EventSender, message: String, stall: Option<InputStall>) {
-    let recording = match RECORDING.lock() {
-        Ok(mut active)
-            if active
-                .as_ref()
-                .is_some_and(|recording| recording.sink.id == id) =>
+fn fail_recording(id: u64, clock: &Arc<InputClock>, message: String, stall: Option<InputStall>) {
+    let recording = {
+        let Ok(mut recorder) = RECORDER.lock() else {
+            return;
+        };
+        // A replacement stream shares the recording id. Ignore an error
+        // already queued by its predecessor, or a stall that has cleared.
+        let Some(active) = recorder.active.as_ref() else {
+            return;
+        };
+        if active.sink.id != id
+            || !Arc::ptr_eq(clock, &active.input.clock)
+            || (stall.is_some() && (active.switching_input || clock.stall().is_none()))
         {
-            active.take()
+            return;
         }
-        _ => None,
-    };
-    let Some(recording) = recording else {
-        return;
+        recorder.interruption = Some(StopRecordingError::Input {
+            message: message.clone(),
+            stall,
+        });
+        recorder.active.take().unwrap()
     };
 
     log::error!(target: "audio", "recording stream error id={id}: {message} stall={stall:?}");
     // A stalled callback may still hold the writer. Report the failure
     // before waiting on it so the overlay can reset and restore media.
     recording.input.current.store(false, Ordering::Relaxed);
-    events.emit(AppEvent::RecordingError {
+    recording.sink.events.emit(AppEvent::RecordingError {
         message,
         recording_id: Some(id),
         stall,
@@ -639,45 +689,129 @@ fn discard_recording_file(writer: &WavWriterHandle, save_path: &Path) {
     }
 }
 
-/// Fails recording `id` if its input stops delivering samples, which is how
-/// an unplugged system-default microphone shows up.
-fn watch_input(id: u64, events: EventSender) {
+impl InputClock {
+    /// Time since the last callback, or since opening if none has arrived.
+    fn stall(&self) -> Option<(u64, u64)> {
+        let last = self.last_input_ms.load(Ordering::Relaxed);
+        let (since, timeout) = if last == NO_INPUT_YET {
+            (self.opened_ms, FIRST_INPUT_TIMEOUT)
+        } else {
+            (last, INPUT_STALL_TIMEOUT)
+        };
+        let gap = elapsed_ms().saturating_sub(since);
+        (gap > timeout.as_millis() as u64).then_some((last, gap))
+    }
+}
+
+/// Give a running stream one restart per recording. Keep the old stream
+/// alive while opening the same device so a transient stall can clear on
+/// its own. Opening a device can block, so the watchdog keeps its deadline.
+fn restart_input(recording: &Recording, last: u64) {
+    let sink = recording.sink.clone();
+    let id = sink.id;
+    let device = recording.input.device.clone();
+    let kind = recording.input.kind;
+    let clock = recording.input.clock.clone();
+    let current = recording.input.current.clone();
+    let spawned = std::thread::Builder::new()
+        .name("audio-input-restart".into())
+        .spawn(move || {
+            let still_stalled = || {
+                current.load(Ordering::Relaxed)
+                    && clock.last_input_ms.load(Ordering::Relaxed) == last
+                    && elapsed_ms().saturating_sub(last) <= FIRST_INPUT_TIMEOUT.as_millis() as u64
+            };
+            if !still_stalled() {
+                return;
+            }
+            let (input, _) = match open_replacement(&sink, &device, kind) {
+                Ok(input) => input,
+                Err(error) => {
+                    log::warn!(target: "audio", "input_restart_failed id={id} error={error}");
+                    return;
+                }
+            };
+
+            // play() can succeed on a disconnected device. Keep the old
+            // stream until one of the two actually delivers samples.
+            while input.clock.last_input_ms.load(Ordering::Relaxed) == NO_INPUT_YET
+                && still_stalled()
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let Ok(mut recorder) = RECORDER.lock() else {
+                return;
+            };
+            // Never wait on a stalled writer with the recorder locked. Stop,
+            // a lid change or a resumed callback may have beaten the restart.
+            if let Some(active) = recorder.active.as_mut()
+                && Arc::ptr_eq(&active.input.clock, &clock)
+                && !active.switching_input
+                && let Ok(_writer) = sink.writer.try_lock()
+                && still_stalled()
+            {
+                active.input.current.store(false, Ordering::Relaxed);
+                input.current.store(true, Ordering::Relaxed);
+                let previous = std::mem::replace(&mut active.input, input);
+                drop(recorder);
+                close_stream(previous.stream);
+                log::info!(target: "audio", "input_restarted id={id}");
+            } else {
+                drop(recorder);
+                close_stream(input.stream);
+            }
+        });
+    if let Err(error) = spawned {
+        log::warn!(target: "audio", "input_restart_failed id={id} error={error}");
+    }
+}
+
+/// The system-default mic can disappear without a stream error. Limit
+/// recovery to one attempt and never wait indefinitely for an unresponsive device.
+fn watch_input(id: u64) {
+    // The last callback timestamp identifies the gap we tried to recover.
+    let mut retried_after = None;
     loop {
         std::thread::sleep(INPUT_WATCHDOG_INTERVAL);
-
-        // The recording's current input, unless it has ended.
-        let clock = match RECORDING.lock() {
-            Ok(active) => match active.as_ref().filter(|recording| recording.sink.id == id) {
-                Some(recording) if recording.switching_input => continue,
-                Some(recording) => recording.input.clock.clone(),
-                None => return,
-            },
-            Err(_) => return,
-        };
-
-        let now_ms = elapsed_ms();
-        let last_ms = clock.last_input_ms.load(Ordering::Relaxed);
-        let (silent_for, timeout) = if last_ms == NO_INPUT_YET {
-            (now_ms.saturating_sub(clock.opened_ms), FIRST_INPUT_TIMEOUT)
-        } else {
-            (now_ms.saturating_sub(last_ms), INPUT_STALL_TIMEOUT)
-        };
-        if silent_for > timeout.as_millis() as u64 {
-            // Compare callback entry and completion without logging or
-            // querying the OS from CoreAudio's realtime thread.
-            let age = |ms| (ms != NO_INPUT_YET).then(|| now_ms.saturating_sub(ms));
-            fail_recording(
-                id,
-                &events,
-                format!("Input device delivered no audio for {silent_for} ms"),
-                Some(InputStall {
-                    callback_age_ms: age(last_ms),
-                    processed_age_ms: age(clock.last_processed_ms.load(Ordering::Relaxed)),
-                    pressure: crate::memory::pressure(),
-                }),
-            );
+        let Ok(recorder) = RECORDER.lock() else {
             return;
+        };
+        let Some(active) = recorder.active.as_ref().filter(|r| r.sink.id == id) else {
+            return;
+        };
+        if active.switching_input {
+            continue;
         }
+        let clock = active.input.clock.clone();
+        let Some((last, gap)) = clock.stall() else {
+            continue;
+        };
+        if retried_after.is_none()
+            && last != NO_INPUT_YET
+            && gap <= FIRST_INPUT_TIMEOUT.as_millis() as u64
+        {
+            log::warn!(target: "audio", "input_stalled id={id} gap_ms={gap} restarting");
+            retried_after = Some(last);
+            restart_input(active, last);
+            continue;
+        }
+        if retried_after == Some(last) && gap <= FIRST_INPUT_TIMEOUT.as_millis() as u64 {
+            continue;
+        }
+        drop(recorder);
+
+        let now = elapsed_ms();
+        let age = |ms| (ms != NO_INPUT_YET).then(|| now.saturating_sub(ms));
+        fail_recording(
+            id,
+            &clock,
+            format!("Input device delivered no audio for {gap} ms"),
+            Some(InputStall {
+                callback_age_ms: age(last),
+                processed_age_ms: age(clock.last_processed_ms.load(Ordering::Relaxed)),
+                pressure: crate::memory::pressure(),
+            }),
+        );
     }
 }
 
@@ -736,10 +870,10 @@ pub fn cleanup_old_recordings(keep: usize) {
         }
     };
 
-    let mut in_flight: Vec<PathBuf> = RECORDING
+    let mut in_flight: Vec<PathBuf> = RECORDER
         .lock()
         .ok()
-        .and_then(|active| Some(active.as_ref()?.save_path.clone()))
+        .and_then(|recorder| Some(recorder.active.as_ref()?.save_path.clone()))
         .into_iter()
         .collect();
     if let Ok(transcribing) = TRANSCRIBING.lock() {
@@ -874,10 +1008,10 @@ pub fn delete_recordings() -> Result<(), String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(format!("Failed to list recordings: {err}")),
     };
-    let mut keep: Vec<PathBuf> = RECORDING
+    let mut keep: Vec<PathBuf> = RECORDER
         .lock()
         .ok()
-        .and_then(|active| Some(active.as_ref()?.save_path.clone()))
+        .and_then(|recorder| Some(recorder.active.as_ref()?.save_path.clone()))
         .into_iter()
         .collect();
     // Held while deleting, so a transcription cannot start on a file that

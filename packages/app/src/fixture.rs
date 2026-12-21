@@ -268,7 +268,7 @@ impl Backend for FixtureBackend {
         self.gate("start_recording_with_device")
     }
 
-    fn stop_recording(&self) -> CommandResult<PathBuf> {
+    fn stop_recording(&self) -> Result<PathBuf, StopRecordingError> {
         self.gate("stop_recording_with_device")?;
         Ok(PathBuf::from("/tmp/mock-recording.wav"))
     }

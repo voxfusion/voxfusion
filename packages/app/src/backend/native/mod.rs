@@ -26,7 +26,8 @@ use crate::backend::{
     AppDictionary, AppInstruction, AudioDevice, Backend, CommandContext, CommandExecutionResult,
     CommandPasteOutcome, CommandProviderInfo, CommandResult, DictionaryWord, EventSender,
     FrontmostApp, InstalledApp, ModelInfo, PermissionState, SiteDictionary, SiteStyle,
-    TargetIdentity, Transcription, TranscriptionCursor, TranscriptionPage, TranscriptionResult,
+    StopRecordingError, TargetIdentity, Transcription, TranscriptionCursor, TranscriptionPage,
+    TranscriptionResult,
 };
 use crate::memory;
 
@@ -182,7 +183,7 @@ impl Backend for NativeBackend {
         audio::start_recording_with_device(&self.events, device_name, recording_id)
     }
 
-    fn stop_recording(&self) -> CommandResult<PathBuf> {
+    fn stop_recording(&self) -> Result<PathBuf, StopRecordingError> {
         audio::stop_recording_with_device()
     }
 

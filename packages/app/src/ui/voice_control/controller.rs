@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::analytics;
-use crate::backend::{self, AppEvent, TargetIdentity};
+use crate::backend::{self, AppEvent, StopRecordingError, TargetIdentity};
 use crate::events;
 use crate::settings::SettingsStore;
 use crate::sounds::{self, Cue};
@@ -1117,7 +1117,7 @@ impl VoiceController {
                         if !pending.track(path.clone()) {
                             drop(pending);
                             let _ = backend.discard_recording(path);
-                            return Err("shutting down".to_string());
+                            return Err(StopRecordingError::Other("shutting down".into()));
                         }
                     }
                     result
@@ -1238,12 +1238,22 @@ impl VoiceController {
                             .unwrap_or_else(|e| e.into_inner())
                             .shutting_down
                     {
-                        log::error!(target: "voice", "stop_recording_failed error={error}");
-                        analytics::capture_error("stop_recording_failed", &error, &[]);
+                        // Stop cleared active_recording_id, so a queued RecordingError
+                        // for this input will be ignored. Report its cause here instead.
+                        let message = match error {
+                            StopRecordingError::Input { message, stall } => {
+                                cx.update(|cx| Self::report_input_error(&message, stall, cx))
+                            }
+                            StopRecordingError::Other(error) => {
+                                log::error!(target: "voice", "stop_recording_failed error={error}");
+                                analytics::capture_error("stop_recording_failed", &error, &[]);
+                                RECORDING_FAILED
+                            }
+                        };
                         Self::show_error(
                             &this,
                             cx,
-                            RECORDING_FAILED,
+                            message,
                             RECORDING_ERROR_HIDE,
                             None,
                             None,
@@ -1439,26 +1449,7 @@ impl VoiceController {
             }
         }
 
-        let error_key = if stall.is_some_and(|s| s.pressure.elevated()) {
-            LOW_MEMORY
-        } else {
-            RECORDING_FAILED
-        };
-        analytics::capture_error(
-            "recording_error_event",
-            message,
-            &[
-                ("memory_pressure", serde_json::json!(stall.map(|s| s.pressure))),
-                ("callback_age_ms", stall.and_then(|s| s.callback_age_ms).into()),
-                ("processed_age_ms", stall.and_then(|s| s.processed_age_ms).into()),
-                ("ram_gib", crate::memory::physical_gib().into()),
-                (
-                    "cleanup_enabled",
-                    SettingsStore::get(cx).text_cleanup_enabled.into(),
-                ),
-            ],
-        );
-
+        let error_key = Self::report_input_error(message, stall, cx);
         self.active_recording_id = None;
         self.set_recording(None, cx);
         self.target = Target::default();
@@ -1481,6 +1472,42 @@ impl VoiceController {
             Self::show_error(&this, cx, error_key, RECORDING_ERROR_HIDE, None, None, None).await
         })
         .detach();
+    }
+
+    fn report_input_error(
+        message: &str,
+        stall: Option<backend::InputStall>,
+        cx: &App,
+    ) -> &'static str {
+        let error_key = if stall.is_some_and(|s| s.pressure.elevated()) {
+            LOW_MEMORY
+        } else {
+            RECORDING_FAILED
+        };
+        analytics::capture_error(
+            "recording_error_event",
+            message,
+            &[
+                (
+                    "memory_pressure",
+                    serde_json::json!(stall.map(|s| s.pressure)),
+                ),
+                (
+                    "callback_age_ms",
+                    stall.and_then(|s| s.callback_age_ms).into(),
+                ),
+                (
+                    "processed_age_ms",
+                    stall.and_then(|s| s.processed_age_ms).into(),
+                ),
+                ("ram_gib", crate::memory::physical_gib().into()),
+                (
+                    "cleanup_enabled",
+                    SettingsStore::get(cx).text_cleanup_enabled.into(),
+                ),
+            ],
+        );
+        error_key
     }
 
     /// Creates and tracks a retention flag for an in-flight dictation (and any
