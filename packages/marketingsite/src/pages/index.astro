@@ -1,311 +1,50 @@
 ---
-import CommandMode from "../components/CommandMode.astro";
-import Faq from "../components/Faq.astro";
-import FeatureGrid from "../components/FeatureGrid.astro";
-import { faqItems } from "../data/faq";
-import { defaultLang, getLocalizedPath, useTranslations } from "../i18n/utils";
-import BaseLayout from "../layouts/BaseLayout.astro";
-import { faqPageSchema, schemaGraph, softwareApplicationSchema } from "../seo";
-
-const lang = defaultLang;
-const t = useTranslations(lang);
-const title = t("meta.title");
-const description = t("meta.description");
-const schema = schemaGraph(softwareApplicationSchema(description), faqPageSchema(faqItems(t)));
-const downloadHref = getLocalizedPath("/download/", lang);
-const githubHref = "https://github.com/voxfusion/voxfusion";
+import Demo from "../components/landing/Demo.astro";
+import Download from "../components/landing/Download.astro";
+import { defaultLang, useTranslations } from "../i18n/utils";
+import Landing from "../layouts/Landing.astro";
+const t = useTranslations(defaultLang);
 ---
-
-<BaseLayout
-	title={title}
-	description={description}
-	lang={lang}
-	schema={schema}
-	showNavLinks
-	overlayNav
-	ctaHref={downloadHref}
-	ctaLabel={`${t("nav.download")} →`}
->
-	<main id="main-content">
-		<header class="hero">
-			<canvas class="hero-bg" data-hero-bg aria-hidden="true"></canvas>
-
-			<div class="hero-content">
-				<h1 class="hero-title">
-					<span class="title-main">{t("hero.title.line1")} {t("hero.title.line2")}</span>
-					<span class="title-accent">{t("hero.title.line3")}</span>
-				</h1>
-				<div class="hero-actions">
-					<a href={downloadHref} class="btn-primary" data-umami-event="hero_download_click">
-						<span class="btn-icon" aria-hidden="true">↓</span>
-						<span>{t("hero.cta.download")}</span>
-					</a>
-					<a href={githubHref} target="_blank" rel="noopener noreferrer" class="text-link" data-umami-event="hero_github_click">
-						{t("hero.cta.github")} <span aria-hidden="true">→</span>
-					</a>
-				</div>
-			</div>
-
-			<a href="#features" class="hero-scroll" aria-label="Scroll to features">
-				<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-					<polyline points="6 9 12 15 18 9"></polyline>
-				</svg>
-			</a>
-		</header>
-
-		<section id="features" class="section">
-			<FeatureGrid lang={lang} />
-		</section>
-
-		<section id="command" class="section">
-			<CommandMode lang={lang} />
-		</section>
-
-		<section id="faq" class="section">
-			<Faq lang={lang} />
-		</section>
-	</main>
-</BaseLayout>
-
-<script>
-	import "../scripts/hero-bg";
-</script>
-
+<Landing>
+	<div class="wrap studio-hero">
+		<div class="pitch">
+			<div class="label">{t("hero.tag")}</div>
+			<h1>{t("hero.heading")} <br/>{t("hero.emphasis")}</h1>
+			<p>{t("hero.copy")}</p>
+			<div class="cta"><Download /><small>{t("hero.platforms")}</small></div>
+		</div>
+		<Demo />
+	</div>
+</Landing>
 <style>
-	.hero {
-		position: relative;
-		isolation: isolate;
-		width: 100%;
-		height: 100vh;
-		height: 100dvh;
-		min-height: 540px;
-		display: flex;
+	.studio-hero {
+		display: grid;
+		grid-template-columns: .96fr 1.04fr;
 		align-items: center;
-		justify-content: center;
-		overflow: hidden;
-		padding: 96px 40px;
-		background: #0a0a0a;
+		gap: 4%;
+		min-height: clamp(740px, 96svh, 1020px);
+		padding-block: 144px 84px;
+		border-bottom: 1px solid var(--rule);
 	}
-
-	.hero-bg {
-		position: absolute;
-		inset: 0;
-		width: 100%;
-		height: 100%;
-		z-index: -1;
-		display: block;
-		pointer-events: none;
-		opacity: 0;
-		transition: opacity 0.65s var(--ease-out);
+	.label { display: flex; align-items: center; gap: 12px; font: 600 13px var(--font-mono); letter-spacing: .03em; text-transform: uppercase; }
+	.label::before { content: ""; width: 30px; height: 14px; background: repeating-linear-gradient(-60deg, currentColor 0 3px, transparent 3px 6px); }
+	h1 { font-weight: 710; line-height: .9; font-size: min(10.2vw,150px); letter-spacing: -.068em; margin: 34px 0; }
+	p { font-size: clamp(18px, 1.5vw, 22px); max-width: 21em; }
+	.cta { margin-top: 36px; display: flex; flex-wrap: wrap; align-items: center; gap: 15px 20px; }
+	small { font-size: 14px; }
+	@media(max-width: 920px) {
+		.studio-hero { grid-template-columns: 1fr; gap: 62px; padding-block: 115px 78px; }
+		.pitch { text-align: center; }
+		h1 { margin: 22px 0; font-size: 11.6vw; }
+		br { display: none; }
+		p { margin-inline: auto; max-width: 25em; }
+		.label, .cta { justify-content: center; }
+		.cta { margin-top: 24px; }
 	}
-
-	.hero-bg[data-ready="true"] {
-		opacity: 1;
-	}
-
-	.hero-content {
-		position: relative;
-		z-index: 1;
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		text-align: center;
-		max-width: 960px;
-		isolation: isolate;
-	}
-
-	.hero-content::before {
-		content: "";
-		position: absolute;
-		top: 50%;
-		left: 50%;
-		width: min(92vw, 760px);
-		height: clamp(240px, 38vh, 360px);
-		transform: translate(-50%, -50%);
-		background: radial-gradient(
-			ellipse at center,
-			rgba(10, 10, 10, 0.72) 0%,
-			rgba(10, 10, 10, 0.44) 42%,
-			rgba(10, 10, 10, 0.14) 70%,
-			transparent 100%
-		);
-		filter: blur(18px);
-		pointer-events: none;
-		z-index: -1;
-	}
-
-	.hero-title {
-		margin-bottom: 44px;
-		font-size: clamp(40px, 5.8vw, 78px);
-		font-weight: 600;
-		line-height: 1.06;
-		letter-spacing: -0.055em;
-		color: #f0f0f0;
-		text-shadow: 0 2px 24px rgba(0, 0, 0, 0.55);
-	}
-
-	.hero-title span {
-		display: block;
-	}
-
-	.title-accent {
-		color: #ff4d19;
-	}
-
-	.hero-actions {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		gap: 28px;
-		flex-wrap: wrap;
-	}
-
-	/* Outlined at rest, filled on hover: one solid orange block above the fold reads as "dark page, neon button". */
-	.btn-primary {
-		display: inline-flex;
-		justify-content: center;
-		align-items: center;
-		gap: 12px;
-		padding: 17px 26px;
-		font-size: 13px;
-		font-weight: 600;
-		background: rgba(10, 10, 10, 0.76);
-		backdrop-filter: blur(10px);
-		-webkit-backdrop-filter: blur(10px);
-		border: 1px solid #ff4d19;
-		color: #ff4d19;
-		box-shadow: 4px 4px 0 #7a2409;
-		transition: background 0.2s, color 0.2s, transform 0.12s, box-shadow 0.12s;
-	}
-
-	.btn-primary:hover {
-		background: #ff4d19;
-		color: #090909;
-	}
-
-	.btn-primary:active {
-		transform: translate(3px, 3px);
-		box-shadow: 1px 1px 0 #7a2409;
-	}
-
-	.btn-icon {
-		font-size: 18px;
-	}
-
-	.text-link {
-		padding-bottom: 3px;
-		border-bottom: 1px solid rgba(255, 255, 255, 0.24);
-		color: #d8d8d8;
-		font-size: 13px;
-		transition: color 0.2s, border-color 0.2s;
-	}
-
-	.text-link:hover {
-		color: #fff;
-		border-color: #ff6b3d;
-	}
-
-	.hero-scroll {
-		position: absolute;
-		bottom: 22px;
-		left: 50%;
-		transform: translateX(-50%);
-		z-index: 1;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 36px;
-		height: 36px;
-		color: rgba(230, 230, 230, 0.42);
-		transition: color 0.2s;
-	}
-
-	.hero-scroll:hover {
-		color: rgba(255, 255, 255, 0.85);
-	}
-
-	.hero-scroll svg {
-		animation: heroScrollDrift 2.2s ease-in-out infinite;
-	}
-
-	@keyframes heroScrollDrift {
-		0%, 100% {
-			transform: translateY(0);
-			opacity: 0.7;
-		}
-		50% {
-			transform: translateY(5px);
-			opacity: 1;
-		}
-	}
-
-	.section {
-		max-width: 1280px;
-		margin: 0 auto;
-		padding-inline: 40px;
-		padding-top: 96px;
-	}
-
-	#command {
-		padding-top: 136px;
-	}
-
-	#faq {
-		padding-top: 144px;
-		padding-bottom: 168px;
-	}
-
-	@media (max-width: 1050px) {
-		.hero, .section {
-			padding-inline: 28px;
-		}
-	}
-
-	@media (max-width: 800px) {
-		.section {
-			padding-top: 72px;
-		}
-		#command {
-			padding-top: 96px;
-		}
-		#faq {
-			padding-top: 104px;
-			padding-bottom: 104px;
-		}
-	}
-
-	@media (max-width: 540px) {
-		.hero, .section {
-			padding-inline: 20px;
-		}
-		.hero {
-			padding-block: 84px;
-		}
-		.hero-title {
-			margin-bottom: 32px;
-			font-size: clamp(34px, 10.5vw, 48px);
-		}
-		.hero-actions {
-			gap: 20px;
-		}
-		.section {
-			padding-top: 64px;
-		}
-		#command {
-			padding-top: 84px;
-		}
-		#faq {
-			padding-top: 88px;
-			padding-bottom: 88px;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.hero-bg, .btn-primary, .text-link, .hero-scroll {
-			transition: none;
-		}
-		.hero-scroll svg {
-			animation: none;
-		}
+	@media(max-width: 540px) {
+		.label { font-size: 11px; }
+		.cta { flex-direction: column; gap: 10px; }
+		.studio-hero { gap: 44px; }
+		p { font-size: 17px; }
 	}
 </style>
