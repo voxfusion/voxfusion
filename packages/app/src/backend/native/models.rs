@@ -539,25 +539,38 @@ pub async fn download_model_file(events: &EventSender, model: &ModelSpec) -> Res
 
     let temp_path = temp_model_path(&destination);
 
-    // Resume from a previous partial download when possible.
-    let mut existing_len = tokio::fs::metadata(&temp_path)
-        .await
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    if let Some(expected) = model.expected_size
-        && existing_len > expected
-    {
-        // An oversized partial cannot be valid; start over.
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        existing_len = 0;
-    }
+    let mut retry_delays = crate::net::RETRY_DELAYS.iter();
+    let existing_len = loop {
+        // Resume from a previous partial download when possible.
+        let mut existing_len = tokio::fs::metadata(&temp_path)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if let Some(expected) = model.expected_size
+            && existing_len > expected
+        {
+            // An oversized partial cannot be valid; start over.
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            existing_len = 0;
+        }
 
-    // A temp file that already has every byte only needs the validation
-    // below — a Range request for it would fail with 416.
-    let already_complete = existing_len > 0 && model.expected_size == Some(existing_len);
-    if !already_complete {
-        stream_to_temp(events, model, &temp_path, existing_len, &cancel).await?;
-    }
+        // A temp file that already has every byte only needs the validation
+        // below — a Range request for it would fail with 416.
+        if existing_len > 0 && model.expected_size == Some(existing_len) {
+            break existing_len;
+        }
+        match stream_to_temp(events, model, &temp_path, existing_len, &cancel).await {
+            Ok(()) => break existing_len,
+            Err(StreamError::Network(error)) => {
+                let Some(delay) = retry_delays.next() else {
+                    return Err(error);
+                };
+                log::warn!(target: "models", "download_retry model_id={} error={error}", model.id);
+                wait_unless_cancelled(*delay, &cancel).await?;
+            }
+            Err(StreamError::Fatal(error)) => return Err(error),
+        }
+    };
 
     let mut actual_size = downloaded_size(model, &temp_path).await?;
     if let Err(error) = verify_checksum(events, model, &temp_path, &cancel).await {
@@ -568,7 +581,9 @@ pub async fn download_model_file(events: &EventSender, model: &ModelSpec) -> Res
         // upload of the file, which the checksum cannot tell apart from a
         // corrupted download: fetch the whole file once more.
         log::warn!(target: "models", "resumed_download_corrupt model_id={} restarting", model.id);
-        stream_to_temp(events, model, &temp_path, 0, &cancel).await?;
+        stream_to_temp(events, model, &temp_path, 0, &cancel)
+            .await
+            .map_err(StreamError::into_message)?;
         actual_size = downloaded_size(model, &temp_path).await?;
         verify_checksum(events, model, &temp_path, &cancel).await?;
     }
@@ -608,6 +623,39 @@ async fn downloaded_size(model: &ModelSpec, temp_path: &Path) -> Result<u64, Str
     }
 }
 
+enum StreamError {
+    /// The connection failed; what arrived so far is kept, so try again.
+    Network(String),
+    Fatal(String),
+}
+
+impl StreamError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Network(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
+impl From<String> for StreamError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+async fn wait_unless_cancelled(delay: Duration, cancel: &AtomicBool) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + delay;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DOWNLOAD_CANCELLED_ERROR.to_string());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+}
+
 /// Streams the model URL into `temp_path`, resuming from `existing_len` bytes
 /// via a Range request when possible (HTTP 206 appends; 200 restarts from
 /// zero). Checks the cancellation flag between chunks; on cancel or error the
@@ -618,7 +666,7 @@ async fn stream_to_temp(
     temp_path: &Path,
     existing_len: u64,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<(), StreamError> {
     use tokio::io::AsyncWriteExt;
 
     let client = reqwest::Client::builder()
@@ -633,11 +681,13 @@ async fn stream_to_temp(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("Failed to start download: {}", e))?;
+        .map_err(|e| {
+            StreamError::Network(format!("Failed to start download: {}", crate::net::describe(e)))
+        })?;
 
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("Download failed: HTTP {}", status));
+        return Err(StreamError::Fatal(format!("Download failed: HTTP {}", status)));
     }
     // 206 = the server honored the Range header, append to the partial file;
     // 200 = full body, truncate and restart from zero.
@@ -673,7 +723,7 @@ async fn stream_to_temp(
                 // Keep the temp file so a later download resumes from here.
                 let _ = file.flush().await;
                 log::info!(target: "models", "download cancelled model_id={}", model.id);
-                return Err(DOWNLOAD_CANCELLED_ERROR.to_string());
+                return Err(StreamError::Fatal(DOWNLOAD_CANCELLED_ERROR.to_string()));
             }
             match tokio::time::timeout(CANCEL_POLL_INTERVAL, stream.next()).await {
                 Ok(item) => break item,
@@ -681,10 +731,10 @@ async fn stream_to_temp(
                     waited += CANCEL_POLL_INTERVAL;
                     if waited >= STALL_TIMEOUT {
                         let _ = file.flush().await;
-                        return Err(format!(
+                        return Err(StreamError::Network(format!(
                             "Download stalled: no data received for {} seconds",
                             STALL_TIMEOUT.as_secs()
-                        ));
+                        )));
                     }
                 }
             }
@@ -692,7 +742,16 @@ async fn stream_to_temp(
         let Some(chunk) = item else {
             break; // stream finished
         };
-        let chunk = chunk.map_err(|e| format!("Download failed: {}", e))?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                let _ = file.flush().await;
+                return Err(StreamError::Network(format!(
+                    "Download failed: {}",
+                    crate::net::describe(e)
+                )));
+            }
+        };
 
         file.write_all(&chunk)
             .await

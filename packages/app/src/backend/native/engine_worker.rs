@@ -17,10 +17,11 @@
 //!    orphaned), and transparently respawns if a backend aborts.
 
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Condvar, LazyLock, Mutex, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::models::{self, Engine};
@@ -225,12 +226,32 @@ struct RunningWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    /// Returns the ggml assertion that aborted the worker, if any.
+    abort_message: Option<JoinHandle<Option<String>>>,
     engine: WorkerEngine,
     model_path: PathBuf,
     last_used: Instant,
 }
 
 impl RunningWorker {
+    /// Says how a worker that closed its pipe without replying ended. `None`
+    /// if it is still running.
+    fn crash_reason(&mut self) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => return None,
+            }
+        };
+        let abort_message = self.abort_message.take().and_then(|t| t.join().ok()?);
+        let detail = abort_message.map(|m| format!(": {m}")).unwrap_or_default();
+        Some(format!("{:?} engine stopped ({status}){detail}", self.engine))
+    }
+
     fn shutdown(mut self) {
         let _ = write_frame(&mut self.stdin, &WorkerRequest::Shutdown, &[]);
         drop(self.stdin);
@@ -322,6 +343,36 @@ fn idle_timeout() -> Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS))
+}
+
+/// Recognizes what ggml prints when it aborts, `<source path>:<line>: <reason>`.
+fn ggml_abort_message(line: &str) -> Option<String> {
+    let (path, rest) = line.split_once(':')?;
+    let (number, _) = rest.split_once(": ")?;
+    let start = path.find("/ggml/src/")?;
+    (path.starts_with('/') && !path.contains(' ') && number.parse::<u32>().is_ok())
+        .then(|| line[start..].trim().to_string())
+}
+
+/// Drains the worker's stderr. Only ggml's reason for aborting is kept: the
+/// engines may print what was said.
+fn watch_stderr(stderr: ChildStderr) -> Option<JoinHandle<Option<String>>> {
+    std::thread::Builder::new()
+        .name("engine-worker-stderr".into())
+        .spawn(move || {
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut line = Vec::new();
+            let mut abort_message = None;
+            while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                if abort_message.is_none() {
+                    abort_message = ggml_abort_message(&text);
+                }
+                line.clear();
+            }
+            abort_message
+        })
+        .ok()
 }
 
 fn ensure_watchdog() {
@@ -516,7 +567,7 @@ fn spawn_and_publish_worker(
         .arg(ENGINE_WORKER_FLAG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
     {
         Ok(c) => c,
@@ -572,6 +623,7 @@ fn spawn_and_publish_worker(
         }
     }
 
+    let abort_message = child.stderr.take().and_then(watch_stderr);
     ensure_watchdog();
     log::info!(
         target: "engine",
@@ -582,6 +634,7 @@ fn spawn_and_publish_worker(
         child,
         stdin,
         stdout,
+        abort_message,
         engine,
         model_path: model_path.to_path_buf(),
         last_used: Instant::now(),
@@ -691,6 +744,8 @@ fn send_request(
                     POOL.1.notify_all();
                     (shutting_down, interrupted)
                 };
+                // Reaps the child, so only once its PID is unpublished above.
+                let err = worker.crash_reason().unwrap_or(err);
                 shutdown_and_untrack(worker);
                 if shutting_down {
                     return Err("Application is shutting down.".to_string());
@@ -960,10 +1015,6 @@ pub fn warm_model_async(active: models::ActiveModel, model_id: String) {
                     shutdown_and_untrack(worker);
                 }
                 Err(err) => {
-                    log::warn!(
-                        target: "engine",
-                        "engine_worker_warm_io_failed model_id={model_id} error={err}"
-                    );
                     {
                         let mut state = POOL.0.lock().unwrap_or_else(|e| e.into_inner());
                         state.in_flight = None;
@@ -971,6 +1022,11 @@ pub fn warm_model_async(active: models::ActiveModel, model_id: String) {
                         state.closing_models.push(worker.model_path.clone());
                         POOL.1.notify_all();
                     }
+                    let err = worker.crash_reason().unwrap_or(err);
+                    log::warn!(
+                        target: "engine",
+                        "engine_worker_warm_io_failed model_id={model_id} error={err}"
+                    );
                     shutdown_and_untrack(worker);
                 }
             }

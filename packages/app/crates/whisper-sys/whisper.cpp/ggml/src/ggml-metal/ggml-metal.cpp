@@ -1106,7 +1106,8 @@ ggml_backend_reg_t ggml_backend_metal_reg(void) {
 
             static ggml_backend_metal_reg_ptr reg_ctx(ggml_backend_metal_reg_init());
 
-            for (int i = 0; i < g_devices; ++i) {
+            const int n_devices = ggml_metal_device_usable() ? g_devices : 0;
+            for (int i = 0; i < n_devices; ++i) {
                 auto * dev = ggml_backend_metal_device_init(&reg, i);
                 devs.emplace_back(dev);
 
