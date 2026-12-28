@@ -15,6 +15,7 @@ mod fixture;
 mod i18n;
 mod logging;
 mod memory;
+mod net;
 mod paths;
 mod platform;
 mod settings;

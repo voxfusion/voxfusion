@@ -1109,6 +1109,25 @@ const char * ggml_metal_device_id_token(enum ggml_metal_device_id id) {
     return "GGML_METAL_DEVICE_GENERIC";
 }
 
+bool ggml_metal_device_usable(void) {
+#if TARGET_CPU_X86_64
+    // Without Metal 3, supports_op rejects MUL_MAT, NORM and SOFT_MAX, so the
+    // GPU gets only the cheap ops. Before macOS 13, which introduced it, make
+    // no Metal call at all.
+    if (@available(macOS 13.0, *)) {
+        @autoreleasepool {
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            const bool usable = [device supportsFamily:MTLGPUFamilyMetal3_GGML];
+            [device release];
+            return usable;
+        }
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
 

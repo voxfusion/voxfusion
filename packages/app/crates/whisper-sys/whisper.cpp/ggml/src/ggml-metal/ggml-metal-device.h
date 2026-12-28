@@ -323,6 +323,9 @@ void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t 
 void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
 
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices);
+
+// false on Intel Macs whose GPU cannot run ggml's matrix multiplications
+bool ggml_metal_device_usable(void);
 void ggml_metal_device_free(ggml_metal_device_t dev);
 
 ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);

@@ -62,9 +62,18 @@ Upstream: `ggml-org/whisper.cpp` tag `v1.9.6` (pruned to `CMakeLists.txt`, `cmak
    upstream `fillBuffer` length bug (`NSMakeRange(bid_dst.offs, size)`) on
    non-shared discrete-GPU buffers.
 
+9. **No Metal on Intel GPUs without Metal 3 (`ggml_metal_device_usable`)**:
+   On macOS 11 with an Intel Mac, every Whisper worker died before replying;
+   where in Metal is not known. ggml rejects the matrix multiplications on
+   these GPUs anyway, so `ggml_backend_metal_reg` registers no device there,
+   without calling Metal before macOS 13, and Whisper runs on the CPU and
+   Accelerate. The check is in the registration because creating the device
+   compiles every shader, even with `use_gpu = false`: 42 s for Whisper Base
+   on an Intel runner without Metal 3.
+
 ## Custom Apple Silicon Metal 4 Encoder & Metal Decoder (`whisper.cpp/src/metal4/`)
 
-9. **Metal 4 hybrid INT8/F16 Whisper encoder (`metal4/whisper-metal4.{h,mm}`)**:
+10. **Metal 4 hybrid INT8/F16 Whisper encoder (`metal4/whisper-metal4.{h,mm}`)**:
    Scoped to Whisper Large v3 Turbo (`128` mels, `32` enc / `4` dec layers,
    `1280×20`), activating at runtime on macOS 26+ Apple Silicon GPUs that
    support `MTLGPUFamilyMetal4` (`5002`) **and** pass the M5+/A19+ hardware
@@ -82,7 +91,7 @@ Upstream: `ggml-org/whisper.cpp` tag `v1.9.6` (pruned to `CMakeLists.txt`, `cmak
    Metal decoder's GPU buffers. Cuts 32-layer Turbo encode from ~295 ms to
    ~118 ms (~2.5× faster).
 
-10. **Standard Metal 2.2+ Q6_0 `half4`-SIMD decoder + GPU Top-K (`metal4/whisper-metal-dec.{h,mm}`)**:
+11. **Standard Metal 2.2+ Q6_0 `half4`-SIMD decoder + GPU Top-K (`metal4/whisper-metal-dec.{h,mm}`)**:
     Scoped to Whisper Large v3 Turbo on all Apple Silicon Macs (M1–M6,
     macOS 11.0+, MSL 2.3 clean) with a `dec_xpose_cross_f16` handoff from ggml
     `kv_cross` whenever the Metal 4 encoder is inactive (e.g. M1–M4 or macOS < 26).
@@ -98,7 +107,7 @@ Upstream: `ggml-org/whisper.cpp` tag `v1.9.6` (pruned to `CMakeLists.txt`, `cmak
     precomputes `static_suppress_mask` / `nst_suppress_ids` once per
     `whisper_context`.
 
-11. **Zero-duplicate-weight offload (`whisper_context::metal_full_offload`)**:
+12. **Zero-duplicate-weight offload (`whisper_context::metal_full_offload`)**:
     Immutable Metal 4 encoder weights and Metal decoder weights live on
     `whisper_context` (per-state scratch and KV caches live on `whisper_state`).
     When both engines are active (and DTW token timestamps are off), `whisper.cpp`

@@ -90,7 +90,7 @@ impl Updater for AppUpdater {
         // where it is fails at once.
         let staging = Staging::create(&bundle)?;
 
-        let archive = block_on(download(&release.url, on_event))??;
+        let archive = block_on(download_with_retries(&release.url, on_event))??;
         verify_signature(&archive, &release.signature, PUBLIC_KEY)?;
 
         replace_bundle(&bundle, &staging, &archive)
@@ -230,30 +230,46 @@ async fn fetch_manifest() -> Result<Manifest, String> {
     serde_json::from_slice(&body).map_err(|error| format!("invalid update manifest: {error}"))
 }
 
-/// Downloads the archive at `url` into memory, reporting each chunk.
-async fn download(
+/// Starts the download over when the connection fails partway.
+async fn download_with_retries(
     url: &str,
     on_event: &mut dyn FnMut(UpdateDownloadEvent),
 ) -> Result<Vec<u8>, String> {
-    let mut response = http_client()?
+    let client = http_client()?;
+    let mut retry_delays = crate::net::RETRY_DELAYS.iter();
+    loop {
+        let error = match download(&client, url, on_event).await {
+            Ok(archive) => return Ok(archive),
+            Err(error) => error,
+        };
+        let delay = retry_delays.next().filter(|_| !error.is_status());
+        let message = crate::net::describe(error);
+        let Some(delay) = delay else {
+            return Err(message);
+        };
+        log::warn!(target: "updater", "download_retry error={message}");
+        tokio::time::sleep(*delay).await;
+    }
+}
+
+/// Downloads the archive at `url` into memory, reporting each chunk.
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    on_event: &mut dyn FnMut(UpdateDownloadEvent),
+) -> Result<Vec<u8>, reqwest::Error> {
+    let mut response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/octet-stream")
         .send()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    if !response.status().is_success() {
-        return Err(format!(
-            "Download request failed with status: {}",
-            response.status()
-        ));
-    }
+        .await?
+        .error_for_status()?;
 
     let content_length = response.content_length();
     let mut archive = Vec::new();
     let mut started = false;
 
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    while let Some(chunk) = response.chunk().await? {
         if !started {
             started = true;
             on_event(UpdateDownloadEvent::Started { content_length });
