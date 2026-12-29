@@ -3,10 +3,10 @@ export const features = {
 		"The VoxFusion window with Home, Dictionary, Style, and Command in the sidebar, showing searchable recent transcriptions with timestamps and duration.",
 	"features.offline.label": "Offline",
 	"features.offline.text":
-		"Whisper and TinyASR run locally on macOS and Windows, with Parakeet and Qwen3-ASR also available on Mac. After you download a model, VoxFusion works without an internet connection.",
+		"Whisper runs locally on macOS and Windows, with Parakeet and Qwen3-ASR also available on Mac. After you download a model, VoxFusion works without an internet connection.",
 	"features.languages.label": "Languages",
 	"features.languages.text":
-		"Whisper supports 99 languages, Qwen3-ASR supports 30, and Parakeet supports 25 European languages. TinyASR models are about 35 MB each and cover nine languages. Choose from compact or full-size models.",
+		"Whisper supports 99 languages, Qwen3-ASR supports 30, and Parakeet supports 25 European languages. Choose from compact or full-size models.",
 	"features.dictionary.label": "Dictionary",
 	"features.dictionary.text":
 		"Add names and custom terms globally, or for specific apps and sites, so VoxFusion spells them correctly.",

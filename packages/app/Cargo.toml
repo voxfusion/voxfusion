@@ -47,7 +47,6 @@ raw-window-handle = "0.6"
 idna = "1"
 url = "2"
 toml = "0.8"
-tinyasr = { path = "crates/tinyasr" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-sys = { path = "crates/whisper-sys", features = ["metal"] }
@@ -105,10 +104,6 @@ whisper-sys = { path = "crates/whisper-sys" }
 [profile.dev.package."*"]
 debug = "line-tables-only"
 
-# Without optimizations it is too slow to dictate with in a debug build.
-[profile.dev.package.tinyasr]
-opt-level = 3
-
 [profile.release]
 debug = "line-tables-only"
 strip = "symbols"
@@ -117,10 +112,6 @@ codegen-units = 1
 opt-level = "s"
 panic = "abort"
 overflow-checks = false
-
-# Speech recognition runs in this crate, so it is built for speed, not size.
-[profile.release.package.tinyasr]
-opt-level = 3
 
 [dev-dependencies]
 minisign = "0.7"

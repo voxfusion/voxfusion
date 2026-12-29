@@ -248,8 +248,6 @@ $LicenseFile = Join-Path $RepoRoot "LICENSE"
 if (Test-Path $LicenseFile) {
     Copy-Item -Force $LicenseFile (Join-Path $StageDir "LICENSE.txt")
 }
-Copy-Item -Force (Join-Path $AppDir "crates\tinyasr\LICENSE") (Join-Path $StageDir "LICENSE-tinyasr.txt")
-Copy-Item -Force (Join-Path $AppDir "crates\tinyasr\models\LICENSE-silero-vad") (Join-Path $StageDir "LICENSE-silero-vad.txt")
 
 $VerInfo = (Get-Item $StagedExe).VersionInfo
 Write-Host "Embedded version info: ProductName='$($VerInfo.ProductName)' FileVersion='$($VerInfo.FileVersion)'"

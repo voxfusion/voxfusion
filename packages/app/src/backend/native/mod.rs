@@ -16,7 +16,6 @@ mod parakeet;
 pub mod permissions;
 mod sites;
 pub(crate) mod text;
-mod tinyasr;
 mod whisper;
 
 use std::path::{Path, PathBuf};
