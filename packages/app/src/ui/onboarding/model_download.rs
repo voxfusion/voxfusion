@@ -23,7 +23,7 @@ use crate::ui::text::{TypeScale as _, text};
 use crate::ui::theme::palette;
 use crate::ui::widgets::model_summary::model_summary;
 use crate::ui::widgets::{icon, spinning};
-use crate::ui::{t, t_upper, t_with};
+use crate::ui::{locale, t, t_upper, t_with};
 
 /// How long the progress bar takes to reach a new length.
 const BAR_TRANSITION: Duration = Duration::from_millis(300);
@@ -170,11 +170,18 @@ impl ModelDownloadStep {
     /// Offers the models that can transcribe in this build, and picks one: the
     /// active model when it is downloaded, else another downloaded one, else
     /// the active model, which on a fresh profile is the recommended one.
+    ///
+    /// TinyASR has a model per language. Only the one for the interface's
+    /// language is offered here, to keep the list short; Settings has them all.
     fn show_models(&mut self, models: Vec<ModelInfo>, cx: &mut Context<Self>) {
+        let own_tinyasr = format!("tinyasr-{}", locale(cx).code());
         self.models = models
             .into_iter()
             .filter(|model| {
                 model.kind == ModelKind::Transcription && model.available && !model.experimental
+            })
+            .filter(|model| {
+                model.engine != "tinyasr" || model.id == own_tinyasr || model.downloaded
             })
             .collect();
 

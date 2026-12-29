@@ -6,13 +6,13 @@ export const faq = {
 		"VoxFusion is free and open source under the MIT License. You need no subscription and no account to use it.",
 	"faq.item2.question": "How does VoxFusion differ from built-in dictation?",
 	"faq.item2.answer":
-		"VoxFusion transcribes locally with Whisper, Parakeet, or Qwen3-ASR and keeps a searchable history you can turn off at any time. It applies your custom dictionary to names and terms, supports styles with Whisper or optional on-device text cleanup, and includes Command Mode for voice edits through your local AI CLI.",
+		"VoxFusion transcribes locally with Whisper, TinyASR, Parakeet, or Qwen3-ASR and keeps a searchable history you can turn off at any time. It applies your custom dictionary to names and terms, supports styles with Whisper or optional on-device text cleanup, and includes Command Mode for voice edits through your local AI CLI.",
 	"faq.item3.question": "Does VoxFusion work in any app?",
 	"faq.item3.answer":
 		"If you can type in an app, you can dictate into it without plugins. VoxFusion types your words directly at the cursor. On macOS, it uses paste for multiline text in supported terminals and when needed to preserve line breaks or tabs.",
 	"faq.item4.question": "Does VoxFusion work without an internet connection?",
 	"faq.item4.answer":
-		"After you download a model once, dictation works completely offline. Whisper models range from about 148 MB to 1.5 GB. On macOS, Parakeet models are about 541 MB to 745 MB, and Qwen3-ASR models are about 631 MB to 1.49 GB. Optional Command Mode calls whichever local AI CLI you choose, which connects to its own provider.",
+		"After you download a model once, dictation works completely offline. TinyASR models are about 32 MB to 37 MB, and Whisper models range from about 148 MB to 1.5 GB. On macOS, Parakeet models are about 541 MB to 745 MB, and Qwen3-ASR models are about 631 MB to 1.49 GB. Optional Command Mode calls whichever local AI CLI you choose, which connects to its own provider.",
 	"faq.item5.question": "Which operating systems does VoxFusion support?",
 	"faq.item5.answer":
 		"VoxFusion supports Apple Silicon and Intel Macs with macOS 11 Big Sur or later, and 64-bit Windows 10 (1903+) or Windows 11 on CPUs with AVX2, FMA, F16C, and BMI2. Transcription runs fastest on Apple Silicon, and Parakeet and Qwen3-ASR are currently macOS-only.",

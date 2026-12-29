@@ -8,7 +8,7 @@ use std::time::Instant;
 use whisper_sys::{TranscribeOptions, WhisperContext, WhisperContextParameters, WhisperState};
 
 use super::db::DbState;
-use super::{apps, audio, cleanup, engine_worker, models, parakeet, sites};
+use super::{apps, audio, cleanup, engine_worker, models, parakeet, sites, tinyasr};
 use crate::backend::TranscriptionResult;
 use crate::memory;
 
@@ -447,6 +447,22 @@ pub fn transcribe_audio(
                 dictionary.as_deref(),
             )?;
             (out.text, None, out.warm, out.load_ms, out.infer_ms)
+        }
+        models::Engine::TinyAsr(languages) => {
+            // Only so many phrases are used: matching site and app entries
+            // come first, as for Qwen3.
+            let dictionary = merge_dictionaries(
+                site_dict.as_deref(),
+                app_dict.as_deref(),
+                default_dict.as_deref(),
+            );
+            let out = tinyasr::transcribe(
+                &model_path,
+                &audio_data,
+                languages,
+                dictionary.as_deref(),
+            )?;
+            (out.text, out.detected_lang, out.warm, out.load_ms, out.infer_ms)
         }
         models::Engine::Whisper => {
             let dictionary = merge_dictionaries(
