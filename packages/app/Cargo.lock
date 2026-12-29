@@ -8147,6 +8147,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyasr"
+version = "0.1.0"
+
+[[package]]
 name = "tinystr"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8826,6 +8830,7 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "tinyasr",
  "tokio",
  "toml 0.8.23",
  "tray-icon",

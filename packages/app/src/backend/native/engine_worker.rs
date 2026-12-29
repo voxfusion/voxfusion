@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use super::models::{self, Engine};
 use super::parakeet;
+use super::tinyasr::TinyAsr;
 use super::whisper;
 use crate::memory;
 
@@ -47,6 +48,7 @@ enum WorkerEngine {
     Whisper,
     Parakeet,
     Qwen3,
+    TinyAsr,
 }
 
 impl WorkerEngine {
@@ -55,6 +57,7 @@ impl WorkerEngine {
             Engine::Whisper => Some(WorkerEngine::Whisper),
             Engine::Parakeet => Some(WorkerEngine::Parakeet),
             Engine::Qwen3 => Some(WorkerEngine::Qwen3),
+            Engine::TinyAsr(_) => Some(WorkerEngine::TinyAsr),
             Engine::Llama => None,
         }
     }
@@ -80,6 +83,12 @@ enum WorkerRequest {
         lib_path: String,
         threads: i32,
         hotwords: Option<String>,
+    },
+    TranscribeTinyAsr {
+        model_path: String,
+        threads: i32,
+        languages: Vec<String>,
+        dictionary: Option<String>,
     },
     TranscribeWhisper {
         model_path: String,
@@ -844,6 +853,38 @@ pub fn transcribe_qwen3(
     }))
 }
 
+/// Transcribes 16 kHz mono PCM via the warm TinyASR worker. Returns `Ok(None)`
+/// where no worker can be spawned (caller runs the engine in-process).
+pub fn transcribe_tinyasr(
+    model_path: &Path,
+    samples: &[f32],
+    languages: &[&str],
+    dictionary: Option<&str>,
+    threads: i32,
+) -> Result<Option<WorkerInference>, String> {
+    if !can_spawn_self() {
+        return Ok(None);
+    }
+
+    let req = WorkerRequest::TranscribeTinyAsr {
+        model_path: model_path.to_string_lossy().into_owned(),
+        threads,
+        languages: languages.iter().map(|&code| code.to_owned()).collect(),
+        dictionary: dictionary.map(str::to_owned),
+    };
+    let resp = send_request(WorkerEngine::TinyAsr, model_path, &req, samples)?;
+    if !resp.ok {
+        return Err(resp.error);
+    }
+    Ok(Some(WorkerInference {
+        text: resp.text,
+        detected_lang: resp.detected_lang,
+        warm: resp.warm,
+        load_ms: resp.load_ms,
+        infer_ms: resp.infer_ms,
+    }))
+}
+
 /// Transcribes 16 kHz mono PCM via the warm Whisper worker.
 /// Returns `Ok(None)` inside test harnesses where spawning `current_exe()`
 /// cannot enter `app::run()` (caller runs in-process `whisper-sys`).
@@ -1090,6 +1131,10 @@ enum LoadedBackend {
         model_path: String,
         session: crisp_ffi::Qwen3Session,
     },
+    TinyAsr {
+        model_path: String,
+        engine: TinyAsr,
+    },
     Whisper {
         model_path: String,
         state: whisper_sys::WhisperState,
@@ -1139,6 +1184,19 @@ fn worker_main() {
                 &lib_path,
                 threads,
                 hotwords.as_deref(),
+                &pcm,
+            ),
+            WorkerRequest::TranscribeTinyAsr {
+                model_path,
+                threads,
+                languages,
+                dictionary,
+            } => handle_tinyasr(
+                &mut loaded,
+                &model_path,
+                threads,
+                &languages,
+                dictionary.as_deref(),
                 &pcm,
             ),
             WorkerRequest::TranscribeWhisper {
@@ -1245,6 +1303,19 @@ fn handle_warm(
                 err_resp("Warm Qwen3-ASR session is not supported on this platform.".to_string())
             }
         }
+        // Runs on the CPU, so there are no shaders to compile: loading is all.
+        WorkerEngine::TinyAsr => match ensure_tinyasr(loaded, model_path, threads) {
+            Ok((warm, load_ms)) => WorkerResponse {
+                ok: true,
+                text: String::new(),
+                detected_lang: None,
+                error: String::new(),
+                warm,
+                load_ms,
+                infer_ms: 0,
+            },
+            Err(e) => err_resp(e),
+        },
         WorkerEngine::Whisper => {
             let (warm, load_ms) = match ensure_whisper(loaded, model_path) {
                 Ok(stats) => stats,
@@ -1432,6 +1503,61 @@ fn handle_qwen3(
     {
         let _ = (loaded, model_path, lib_path, threads, hotwords, pcm);
         err_resp("Warm Qwen3-ASR session is not supported on this platform.".to_string())
+    }
+}
+
+fn ensure_tinyasr(
+    loaded: &mut LoadedBackend,
+    model_path: &str,
+    threads: i32,
+) -> Result<(bool, u64), String> {
+    if let LoadedBackend::TinyAsr {
+        model_path: current,
+        ..
+    } = loaded
+        && current == model_path
+    {
+        return Ok((true, 0));
+    }
+    *loaded = LoadedBackend::None;
+    let t0 = Instant::now();
+    let engine = TinyAsr::open(Path::new(model_path), threads)?;
+    let load_ms = t0.elapsed().as_millis() as u64;
+    *loaded = LoadedBackend::TinyAsr {
+        model_path: model_path.to_string(),
+        engine,
+    };
+    Ok((false, load_ms))
+}
+
+fn handle_tinyasr(
+    loaded: &mut LoadedBackend,
+    model_path: &str,
+    threads: i32,
+    languages: &[String],
+    dictionary: Option<&str>,
+    pcm: &[f32],
+) -> WorkerResponse {
+    let (warm, load_ms) = match ensure_tinyasr(loaded, model_path, threads) {
+        Ok(stats) => stats,
+        Err(e) => return err_resp(e),
+    };
+    let LoadedBackend::TinyAsr { engine, .. } = loaded else {
+        return err_resp("TinyASR model not loaded.".to_string());
+    };
+    let languages: Vec<&str> = languages.iter().map(String::as_str).collect();
+    let t0 = Instant::now();
+    match engine.transcribe(pcm, &languages, dictionary) {
+        Ok((text, detected_lang)) => WorkerResponse {
+            ok: true,
+            text,
+            detected_lang,
+            error: String::new(),
+            warm,
+            load_ms,
+            infer_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(e) => err_resp(e),
     }
 }
 

@@ -108,6 +108,8 @@ if [ "$PROFILE" = "release" ] && [ -d "$BUILD_DIR/$PROFILE/voxfusion-app.dSYM" ]
   cp -RL "$BUILD_DIR/$PROFILE/voxfusion-app.dSYM" "$OUT_DIR/voxfusion-app.dSYM"
 fi
 cp macos/icon.icns "$APP/Contents/Resources/icon.icns"
+cp crates/tinyasr/LICENSE "$APP/Contents/Resources/LICENSE-tinyasr.txt"
+cp crates/tinyasr/models/LICENSE-silero-vad "$APP/Contents/Resources/LICENSE-silero-vad.txt"
 
 sed "s/__VERSION__/$VERSION/g" macos/Info.plist > "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Contents/Info.plist"

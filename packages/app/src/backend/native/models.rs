@@ -19,6 +19,9 @@ pub enum Engine {
     Whisper,
     Parakeet,
     Qwen3,
+    /// With the languages to choose from, the main one first, by their codes in
+    /// the language pack.
+    TinyAsr(&'static [&'static str]),
     Llama,
 }
 
@@ -28,22 +31,25 @@ impl Engine {
             Engine::Whisper => "whisper",
             Engine::Parakeet => "parakeet",
             Engine::Qwen3 => "qwen3",
+            Engine::TinyAsr(_) => "tinyasr",
             Engine::Llama => "llama",
         }
     }
 
     pub fn kind(self) -> ModelKind {
         match self {
-            Engine::Whisper | Engine::Parakeet | Engine::Qwen3 => ModelKind::Transcription,
+            Engine::Whisper | Engine::Parakeet | Engine::Qwen3 | Engine::TinyAsr(_) => {
+                ModelKind::Transcription
+            }
             Engine::Llama => ModelKind::Cleanup,
         }
     }
 
-    /// Whether this build can run the engine: Whisper is compiled in, while
-    /// Parakeet/Qwen3-ASR use `crispasr` and cleanup models use `llama-server`.
+    /// Whether this build can run the engine: Whisper and TinyASR are compiled
+    /// in, while Parakeet/Qwen3-ASR use `crispasr` and cleanup models use `llama-server`.
     pub fn is_available(self) -> bool {
         match self {
-            Engine::Whisper => true,
+            Engine::Whisper | Engine::TinyAsr(_) => true,
             Engine::Parakeet | Engine::Qwen3 => super::parakeet::engine_available(),
             Engine::Llama => super::cleanup::engine_available(),
         }
@@ -185,6 +191,127 @@ const MODELS: &[ModelSpec] = &[
         sha256: Some("f63771c02dfa486d9399d41ab6ab8cd2d8ca24e077cd32130ea1f67f4fd8dade"),
         size_label: "~631 MB",
         languages: "30 languages",
+        experimental: false,
+        recommended: false,
+    },
+    // Telegram's TinyASR (Apache 2.0). Its packs hold several languages, but
+    // telling close ones apart fails on short dictations (Russian was taken for
+    // Ukrainian in 15% of 2 s clips), so each entry is one language of a pack,
+    // with English where the pack has it.
+    ModelSpec {
+        id: "tinyasr-en",
+        name: "TinyASR English",
+        engine: Engine::TinyAsr(&["en"]),
+        filename: "tinyasr-en.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-ru-uk.tzf.gz",
+        expected_size: Some(33_400_935),
+        sha256: Some("5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"),
+        size_label: "~33 MB",
+        languages: "English",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-ru",
+        name: "TinyASR Russian",
+        engine: Engine::TinyAsr(&["ru", "en"]),
+        filename: "tinyasr-ru.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-ru-uk.tzf.gz",
+        expected_size: Some(33_400_935),
+        sha256: Some("5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"),
+        size_label: "~33 MB",
+        languages: "Russian, English",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-uk",
+        name: "TinyASR Ukrainian",
+        engine: Engine::TinyAsr(&["uk", "en"]),
+        filename: "tinyasr-uk.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-ru-uk.tzf.gz",
+        expected_size: Some(33_400_935),
+        sha256: Some("5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"),
+        size_label: "~33 MB",
+        languages: "Ukrainian, English",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-es",
+        name: "TinyASR Spanish",
+        engine: Engine::TinyAsr(&["es", "en"]),
+        filename: "tinyasr-es.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-es-it-pt.tzf.gz",
+        expected_size: Some(32_201_841),
+        sha256: Some("7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"),
+        size_label: "~32 MB",
+        languages: "Spanish, English",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-it",
+        name: "TinyASR Italian",
+        engine: Engine::TinyAsr(&["it", "en"]),
+        filename: "tinyasr-it.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-es-it-pt.tzf.gz",
+        expected_size: Some(32_201_841),
+        sha256: Some("7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"),
+        size_label: "~32 MB",
+        languages: "Italian, English",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-pt",
+        name: "TinyASR Portuguese",
+        engine: Engine::TinyAsr(&["pt", "en"]),
+        filename: "tinyasr-pt.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-es-it-pt.tzf.gz",
+        expected_size: Some(32_201_841),
+        sha256: Some("7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"),
+        size_label: "~32 MB",
+        languages: "Portuguese, English",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-fr",
+        name: "TinyASR French",
+        engine: Engine::TinyAsr(&["fr"]),
+        filename: "tinyasr-fr.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/fr-de.tzf.gz",
+        expected_size: Some(32_274_593),
+        sha256: Some("bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226"),
+        size_label: "~32 MB",
+        languages: "French",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-de",
+        name: "TinyASR German",
+        engine: Engine::TinyAsr(&["de"]),
+        filename: "tinyasr-de.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/fr-de.tzf.gz",
+        expected_size: Some(32_274_593),
+        sha256: Some("bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226"),
+        size_label: "~32 MB",
+        languages: "German",
+        experimental: false,
+        recommended: false,
+    },
+    ModelSpec {
+        id: "tinyasr-zh",
+        name: "TinyASR Chinese",
+        engine: Engine::TinyAsr(&["zh-Hans"]),
+        filename: "tinyasr-zh.tzf.gz",
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/zh.tzf.gz",
+        expected_size: Some(37_248_428),
+        sha256: Some("533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59"),
+        size_label: "~37 MB",
+        languages: "Chinese",
         experimental: false,
         recommended: false,
     },
