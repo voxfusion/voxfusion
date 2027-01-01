@@ -1,0 +1,85 @@
+---
+import sample from "../../assets/dictation.mp3";
+import { defaultLang, useTranslations } from "../../i18n/utils";
+const t = useTranslations(defaultLang);
+const words = t("hero.demo.transcript").split(" ");
+// The demo uses Kokoro's af_heart voice at 0.95x.
+---
+<div class="demo" data-demo>
+	<audio src={sample} preload="none"></audio>
+	<div class="controls">
+		<button class="play" data-umami-event="demo_play" data-play={t("hero.demo.play")} data-pause={t("hero.demo.pause")}>
+			<svg width="19" height="19" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+				<path class="triangle" d="M5 3.6Q5 2 6.5 2.8L17 9Q18.5 10 17 11L6.5 17.2Q5 18 5 16.4Z"/>
+				<path class="pause" d="M4 3h4v14H4zm8 0h4v14h-4z"/>
+			</svg>
+			<span>{t("hero.demo.play")}</span>
+		</button>
+	</div>
+	<div class="transcript" data-error={t("hero.demo.error")}>
+		{words.map((word) => <span>{word} </span>)}
+	</div>
+</div>
+<script>
+	const demo = document.querySelector<HTMLElement>("[data-demo]")!;
+	const player = demo.querySelector("audio")!;
+	const play = demo.querySelector<HTMLButtonElement>(".play")!;
+	const caption = demo.querySelector<HTMLElement>(".transcript")!;
+	const words = caption.querySelectorAll("span");
+	// Word onsets in the bundled example, in seconds.
+	const starts = [0, 0.22, 0.37, 0.57, 0.86, 1.12, 1.96, 2.08, 2.28, 2.43, 2.56, 2.69];
+	function sync() {
+		const now = player.currentTime;
+		words.forEach((word, i) => word.classList.toggle("spoken", now >= starts[i]));
+	}
+	function updateButton() {
+		demo.classList.toggle("playing", !player.paused);
+		play.querySelector("span")!.textContent = player.paused ? play.dataset.play! : play.dataset.pause!;
+	}
+	play.onclick = async () => {
+		if (!player.paused) return player.pause();
+		demo.classList.remove("error");
+		demo.classList.add("started");
+		try {
+			await player.play();
+		} catch (error) {
+			if (!(error instanceof DOMException && error.name === "AbortError")) demo.classList.add("error");
+		}
+	};
+	player.onplay = updateButton;
+	player.onpause = updateButton;
+	// timeupdate alone can skip short words between browser updates.
+	let frame = 0;
+	function followAudio() {
+		sync();
+		if (!player.paused) frame = requestAnimationFrame(followAudio);
+	}
+	player.onplaying = () => {
+		cancelAnimationFrame(frame);
+		followAudio();
+	};
+	player.onended = sync;
+</script>
+<style>
+	.demo .play { min-width: 115px; white-space: nowrap; }
+	.controls, .play { display: flex; align-items: center; }
+	.controls .play { gap: 10px; font-size: 16px; font-weight: 550; letter-spacing: -.02em; height: 50px; }
+	.play:hover span { text-decoration: underline; text-underline-offset: 5px; }
+	.pause, .playing .triangle, .error .transcript span { display: none; }
+	.playing .pause { display: block; }
+	.transcript { font-size: 17px; text-align: center; }
+	.demo .transcript {
+		visibility: hidden; position: absolute; top: calc(100% + 22px); width: min(440px, 85vw);
+		left: 50%; transform: translateX(-50%); border-radius: 12px; padding: 14px 20px;
+		background: var(--canvas); color: var(--ink); box-shadow: 0 5px 36px #0002; border: 1px solid var(--rule);
+	}
+	.demo.started .transcript { visibility: visible; }
+	.transcript span { opacity: .58; }
+	.transcript span.spoken { opacity: 1; }
+	.error .transcript::after { content: attr(data-error); }
+	@media(max-width: 760px) {
+		.demo .play { min-width: 102px; }
+		.controls .play { font-size: 15px; gap: 6px; }
+		.demo .transcript { width: min(360px, 88vw); }
+	}
+</style>
