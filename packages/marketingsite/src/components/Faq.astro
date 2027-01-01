@@ -12,7 +12,7 @@ const items = faqItems(t);
 ---
 
 <div class="faq">
-	<h2 class="faq-title" data-umami-view="view_faq">{t("faq.tag")}</h2>
+	<h2 class="faq-title" data-umami-view="view_faq">{t("hero.faq.heading")}</h2>
 	<div class="faq-list">
 		{items.map((item) => (
 			<details class="faq-item">
@@ -28,31 +28,22 @@ const items = faqItems(t);
 </div>
 
 <style>
-	.faq { max-width: 760px; margin-inline: auto; }
-	.faq-title { margin-bottom: 24px; color: #8a8a8a; font-size: 11px; font-weight: 400; letter-spacing: .14em; text-transform: uppercase; text-align: center; }
-
-	.faq-list { border-top: 1px solid #262626; }
-	.faq-item { border-bottom: 1px solid #262626; interpolate-size: allow-keywords; }
-	.faq-item summary { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 20px 0; cursor: pointer; list-style: none; }
-	.faq-item summary::-webkit-details-marker { display: none; }
-	.faq-item summary:hover h3, .faq-item[open] h3 { color: #fff; }
-	.faq-item summary:focus-visible { outline: 2px solid #ff7045; outline-offset: 2px; }
-	.faq-item h3 { font-size: 15px; font-weight: 400; line-height: 1.5; color: #d4d4d4; text-wrap: pretty; transition: color .2s; }
-	.faq-marker { font-size: 15px; color: var(--text-3); }
+	.faq { display: grid; grid-template-columns: 1fr 1.7fr; gap: 22px 6%; }
+	.faq-list { grid-area: 1 / 2 / 3; border-top: 1px solid var(--rule); }
+	.faq-item { border-bottom: 1px solid var(--rule); }
+	summary { display: flex; justify-content: space-between; gap: 16px; padding-block: 22px; cursor: pointer; list-style: none; }
+	summary::-webkit-details-marker { display: none; }
+	h3 { font-size: clamp(18px, 1.5vw, 22px); font-weight: 500; letter-spacing: -.03em; text-wrap: pretty; }
+	.faq-marker { font-size: 22px; line-height: 1; color: var(--spot); }
 	.faq-marker::before { content: "+"; }
-	.faq-item[open] .faq-marker::before { content: "−"; }
-	.faq-item p { max-width: 640px; padding-bottom: 22px; color: #a8a8a8; font-size: 13px; line-height: 1.9; }
-	/* Answers slide open where the browser can animate to height: auto. */
-	.faq-item::details-content { block-size: 0; overflow: clip; opacity: 0; transition: block-size .3s var(--ease-out), opacity .3s, content-visibility .3s allow-discrete; }
-	.faq-item[open]::details-content { block-size: auto; opacity: 1; }
-
-	.faq-contact { display: block; width: fit-content; margin: 32px auto 0; padding-bottom: 3px; border-bottom: 1px solid #3a3a3a; color: #a8a8a8; font-size: 12px; transition: color .2s, border-color .2s; }
-	.faq-contact:hover { color: #fff; border-color: #ff6b3d; }
-
-	@media (max-width: 540px) {
-		.faq-item h3 { font-size: 14px; }
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.faq-item::details-content, .faq-item h3, .faq-contact { transition: none; }
+	details[open] .faq-marker::before { content: "−"; }
+	summary:hover, details[open] h3 { color: var(--spot); }
+	p { max-width: 670px; padding-bottom: 24px; color: var(--quiet); }
+	.faq-contact { align-self: start; width: fit-content; height: fit-content; padding-bottom: 3px; border-bottom: 1px solid var(--rule); }
+	.faq-contact:hover { border-color: currentColor; }
+	.faq-title { align-self: end; }
+	@media(max-width: 860px) {
+		.faq { display: flex; flex-direction: column; gap: 30px; }
+		.faq-title { align-self: start; }
 	}
 </style>
