@@ -2,7 +2,8 @@
 //!
 //! A hotkey is either modifier-only (`LeftControl+LeftOption`), which the
 //! native key watcher observes, or a combination ending in a regular key
-//! (`Command+Shift+K`), which is registered as a global shortcut.
+//! (`Command+Shift+K`), which is registered as a global shortcut. A symbol
+//! key (`]`) is a global shortcut without modifiers too.
 
 use global_hotkey::hotkey::HotKey;
 
@@ -37,6 +38,10 @@ const COMBO_MODIFIER_NAMES: [&str; 13] = [
     "Fn",
 ];
 
+/// The keys that can be a hotkey without modifiers. The other apps no longer
+/// get a key taken this way, so letters, digits and editing keys are left out.
+const SYMBOL_KEYS: [&str; 11] = ["`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/"];
+
 /// The hotkey string for a set of held modifier keys.
 pub fn system_hotkey_from_keys(keys: &[SystemKey]) -> String {
     SYSTEM_HOTKEYS
@@ -66,7 +71,7 @@ pub fn is_system_only_hotkey(hotkey: &str) -> bool {
 
 /// Whether one of the two backends can register `hotkey`.
 pub fn is_valid_hotkey(hotkey: &str) -> bool {
-    if is_system_only_hotkey(hotkey) {
+    if is_system_only_hotkey(hotkey) || SYMBOL_KEYS.contains(&hotkey) {
         return true;
     }
 

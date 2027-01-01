@@ -14,8 +14,8 @@ use crate::backend::{self, AppEvent, SystemKey, command_error};
 use crate::events;
 use crate::settings::SettingsStore;
 use crate::ui::hotkeys::{
-    hotkey_display_name, same_shortcut, system_hotkey_from_keys, validate_hands_free_hotkey,
-    validate_hold_to_speak_hotkey,
+    hotkey_display_name, is_valid_hotkey, same_shortcut, system_hotkey_from_keys,
+    validate_hands_free_hotkey, validate_hold_to_speak_hotkey,
 };
 
 /// Which of the dictation or Command Mode hotkeys a recorder sets.
@@ -139,7 +139,8 @@ struct Capture {
     /// The modifiers pressed since recording started. A combination takes
     /// its modifiers from here, so one held from before does not count.
     held: Modifiers,
-    /// The modifier-only hotkey the native watcher last reported.
+    /// The modifier-only hotkey the native watcher last reported. Empty once
+    /// a regular key joins the modifiers.
     system_hotkey: String,
 }
 
@@ -159,11 +160,13 @@ impl Capture {
 
     fn key_pressed(&mut self, key: &str) {
         self.pending = combination(self.held, &hotkey_key(key));
+        self.system_hotkey.clear();
     }
 
-    /// The combination to save now that a regular key was released.
+    /// The combination or symbol key to save now that a regular key was
+    /// released.
     fn key_released(&self) -> Option<String> {
-        self.pending.contains('+').then(|| self.pending.clone())
+        (self.pending.contains('+') || is_valid_hotkey(&self.pending)).then(|| self.pending.clone())
     }
 
     fn system_keys_pressed(&mut self, keys: &[SystemKey]) {
@@ -171,9 +174,15 @@ impl Capture {
         self.pending = hotkey_display_name(&self.system_hotkey);
     }
 
-    /// The modifier-only hotkey to save now that every modifier was released.
+    /// The hotkey to save now that every modifier was released. That may come
+    /// before the release of a combination's regular key, which macOS does not
+    /// even report while Command is held.
     fn system_keys_released(&self) -> Option<String> {
-        (!self.system_hotkey.is_empty()).then(|| self.system_hotkey.clone())
+        if self.system_hotkey.is_empty() {
+            return self.key_released();
+        }
+
+        Some(self.system_hotkey.clone())
     }
 }
 
