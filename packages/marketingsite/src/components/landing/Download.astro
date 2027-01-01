@@ -1,0 +1,31 @@
+---
+import { defaultLang, getLocalizedPath, useTranslations } from "../../i18n/utils";
+const t = useTranslations(defaultLang);
+---
+<a href={getLocalizedPath("/download/", defaultLang)} data-umami-event="hero_download_click">
+	{t("hero.cta.download")}
+	<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+		<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+	</svg>
+</a>
+<style>
+	a {
+		background: var(--button);
+		color: var(--button-ink);
+		border-radius: var(--radius, 40px);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 14px;
+		padding: 0 27px;
+		height: 56px;
+		font-size: 16px;
+		font-weight: 650;
+		letter-spacing: -.025em;
+		transition: transform .2s, box-shadow .2s;
+	}
+	a:hover { transform: translateY(-2px); box-shadow: 0 6px 24px #0002; }
+	a:active { transform: translateY(1px); }
+	@media(max-width: 520px) { a { font-size: 15px; height: 51px; padding-inline: 21px; gap: 10px; white-space: nowrap; } }
+	@media(max-width: 360px) { a { padding-inline: 14px; } }
+</style>
